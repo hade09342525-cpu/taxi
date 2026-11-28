@@ -25,7 +25,7 @@
   input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--taxi);outline-offset:2px}
 
   /* الخريطة */
-  #map{position:fixed;inset:0;direction:ltr;z-index:0}
+  #map{position:fixed;inset:0;direction:ltr;z-index:0;background:#DFE7E5}
   .leaflet-control-zoom{border:0!important;box-shadow:var(--shadow)!important}
 
   /* الشريط العلوي */
@@ -98,6 +98,7 @@
   .person .avatar{width:42px;height:42px;font-size:17px}
   .person div:nth-child(2){flex:1;font-size:14px}.person small{color:var(--muted);display:block;font-size:12px}
   .call{width:42px;height:42px;border-radius:50%;background:var(--ok);color:#fff;display:grid;place-items:center;text-decoration:none}
+  .plate{border:2px solid #14313A;border-radius:8px;padding:2px 10px;font-weight:800;letter-spacing:1px;background:#fff;color:#14313A;direction:ltr;font-size:14px}
   .hist{display:grid;gap:0;border:1px solid var(--line);border-radius:14px;overflow:hidden}
   .hist div{display:flex;justify-content:space-between;gap:8px;padding:10px 14px;font-size:13.5px}
   .hist div+div{border-top:1px solid var(--line)}.hist small{color:var(--muted)}
@@ -209,9 +210,11 @@ if (configured) {
 }
 
 /* ---------- التسعير ---------- */
-const BASE_NEW = 75;     // المتر الثابت = 7500 قديمة
-const PER_KM_NEW = 250;  // الكيلو = 25000 قديمة
-const fareNew = km => Math.round((BASE_NEW + PER_KM_NEW * km) / 5) * 5;
+const VEHICLES = {
+  car:   { label: 'سيارة',       perKm: 250 },  // 25000 قديمة للكيلو
+  motor: { label: 'دراجة نارية', perKm: 75 }    // 7500 قديمة للكيلو
+};
+const fareNew = (km, type) => Math.round(VEHICLES[type].perKm * km / 5) * 5;
 
 /* ---------- الأيقونات ---------- */
 const ic = {
@@ -231,7 +234,7 @@ const logo = (s = 30) => `<svg class="logo" style="width:${s}px;height:${s}px" v
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const S = {
   booting: true, currency: 'new', user: null, profile: null, signingUp: false,
-  authMode: 'login', authRole: 'customer', err: '', showPw: false,
+  authMode: 'login', authRole: 'customer', authVehicle: 'car', vehicle: 'car', err: '', showPw: false,
   pickup: null, dest: null, pickupName: '', destName: '', km: null,
   orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
   available: false, drawnId: null, busy: false, confirmCancel: false, audio: null
@@ -267,8 +270,24 @@ function beep() {
 const dark = matchMedia('(prefers-color-scheme: dark)').matches;
 const map = L.map('map', { zoomControl: false }).setView([33.5138, 36.2765], 13);
 L.control.zoom({ position: 'bottomleft' }).addTo(map);
-L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/${dark ? 'dark_all' : 'voyager'}/{z}/{x}/{y}{r}.png`,
-  { maxZoom: 19, subdomains: 'abcd', attribution: '© OpenStreetMap © CARTO' }).addTo(map);
+const TILES = [
+  { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', opt: { attribution: '© OpenStreetMap' } },
+  { url: 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png', opt: { subdomains: 'abc', attribution: '© OpenStreetMap' } },
+  { url: 'https://tile.openstreetmap.de/{z}/{x}/{y}.png', opt: { attribution: '© OpenStreetMap' } },
+  { url: `https://{s}.basemaps.cartocdn.com/rastertiles/${dark ? 'dark_all' : 'voyager'}/{z}/{x}/{y}{r}.png`, opt: { subdomains: 'abcd', attribution: '© OpenStreetMap © CARTO' } },
+  { url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', opt: { attribution: 'Esri' } }
+];
+let tileIdx = -1, tileLayer = null, tileErrors = 0;
+function nextTiles() {
+  if (tileLayer) map.removeLayer(tileLayer);
+  tileIdx++;
+  if (tileIdx >= TILES.length) { toast('الخريطة ما عم تتحمّل. تأكد من الإنترنت أو جرّب شبكة تانية.', true); return; }
+  tileErrors = 0;
+  const layer = tileLayer = L.tileLayer(TILES[tileIdx].url, { maxZoom: 19, ...TILES[tileIdx].opt }).addTo(map);
+  layer.on('tileerror', () => { if (layer === tileLayer && ++tileErrors === 4) nextTiles(); });
+  layer.on('tileload', () => { if (layer === tileLayer) tileErrors = 0; });
+}
+nextTiles();
 const layers = L.layerGroup().addTo(map);
 const pin = c => L.divIcon({ className: '', html: `<div class="pin" style="background:${c}"></div>`, iconSize: [20, 20], iconAnchor: [10, 10] });
 
@@ -379,7 +398,7 @@ function startListeners() {
     syncMap(); render();
   }, onErr));
   if (S.profile.role === 'driver') {
-    unsubs.push(onSnapshot(query(collection(db, 'orders'), where('status', '==', 'searching')), snap => {
+    unsubs.push(onSnapshot(query(collection(db, 'orders'), where('status', '==', 'searching'), where('vehicleType', '==', S.profile.vehicle)), snap => {
       S.open = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(a) - ms(b));
       const fresh = S.open.filter(o => !prevOpen.has(o.id) && !S.skipped.has(o.id));
       if (S.available && fresh.length && prevOpen.size + fresh.length > 0 && !(S.myOrder && ACTIVE.includes(S.myOrder.status))) { beep(); toast('وصلك طلب جديد'); }
@@ -404,11 +423,20 @@ async function submitAuth() {
   try {
     if (S.authMode === 'signup') {
       const name = $('#nm').value.trim(), phone = $('#ph').value.trim();
-      if (name.length < 2) { S.err = 'اكتب اسمك.'; render(); return; }
+      const isDriver = S.authRole === 'driver';
+      if (isDriver ? !/^\S+\s+\S+/.test(name) : name.length < 2) { S.err = isDriver ? 'اكتب الاسم الكامل (الاسم والكنية).' : 'اكتب اسمك.'; render(); return; }
       if (!/^\+?[0-9\s-]{8,15}$/.test(phone)) { S.err = 'رقم الهاتف مكتوب غلط.'; render(); return; }
+      const profile = { name, phone, role: S.authRole };
+      if (isDriver) {
+        profile.vehicle = S.authVehicle;
+        if (S.authVehicle === 'car') {
+          const carModel = $('#cm').value.trim(), plate = $('#pl').value.trim();
+          if (!carModel || !plate) { S.err = 'اكتب نوع السيارة ورقم اللوحة.'; render(); return; }
+          profile.carModel = carModel; profile.plate = plate;
+        }
+      }
       S.signingUp = true; S.busy = true; render();
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
-      const profile = { name, phone, role: S.authRole };
       await setDoc(doc(db, 'users', cred.user.uid), profile);
       S.signingUp = false;
       S.user = cred.user; S.profile = profile;
@@ -440,7 +468,7 @@ const actions = {
     const [pn, dn] = [S.pickupName || await placeName(S.pickup), S.destName || await placeName(S.dest)];
     await addDoc(collection(db, 'orders'), {
       customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
-      pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, km: S.km, fareNew: fareNew(S.km),
+      pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, km: S.km, vehicleType: S.vehicle, fareNew: fareNew(S.km, S.vehicle),
       status: 'searching', createdAt: serverTimestamp()
     });
   }),
@@ -452,7 +480,11 @@ const actions = {
     await runTransaction(db, async tx => {
       const snap = await tx.get(orderRef(id));
       if (!snap.exists() || snap.data().status !== 'searching') throw new Error('taken');
-      tx.update(orderRef(id), { status: 'accepted', driverId: S.user.uid, driverName: S.profile.name, driverPhone: S.profile.phone });
+      tx.update(orderRef(id), {
+        status: 'accepted', driverId: S.user.uid,
+        driverFirstName: S.profile.name.trim().split(/\s+/)[0],
+        driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || ''
+      });
     });
   }),
   reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
@@ -480,12 +512,13 @@ const actions = {
 const errBox = () => S.err ? `<div class="status err" role="alert">${esc(S.err)}</div>` : '';
 const initial = n => esc((n || '?').trim().charAt(0));
 
-function fareBox(km) {
+function fareBox(km, type) {
+  const v = VEHICLES[type] || VEHICLES.car;
   return `<div class="fare">
+    <div><span>نوع المشوار</span><span>${v.label}</span></div>
     <div><span>المسافة</span><span>${km.toFixed(1)} كم</span></div>
-    <div><span>المتر (ثابت)</span><span>${money(BASE_NEW)}</span></div>
-    <div><span>${money(PER_KM_NEW)} × ${km.toFixed(1)} كم</span><span>${money(Math.round(PER_KM_NEW * km))}</span></div>
-    <div class="total"><span>الأجرة التقريبية</span><span>${money(fareNew(km))}</span></div>
+    <div><span>سعر الكيلومتر</span><span>${money(v.perKm)}</span></div>
+    <div class="total"><span>الأجرة التقريبية</span><span>${money(fareNew(km, type || 'car'))}</span></div>
   </div>`;
 }
 
@@ -509,6 +542,18 @@ const person = (name, role, phone) => `<div class="person">
   <div>${esc(name)}<small>${role}</small></div>
   <a class="call" href="tel:${esc(phone)}" aria-label="اتصال بـ ${esc(name)}">${svg('phone')}</a></div>`;
 
+function driverCard(o) {
+  const motor = o.driverVehicle === 'motor';
+  return `<div class="person">
+    <div class="avatar">${initial(o.driverFirstName)}</div>
+    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}</small></div>
+    ${motor ? '' : `<div class="plate" aria-label="رقم اللوحة">${esc(o.driverPlate)}</div>`}
+  </div>`;
+}
+
+const vehicleSel = () => `<div class="roles" role="group" aria-label="نوع المركبة">${Object.entries(VEHICLES).map(([k, v]) =>
+  `<button data-veh="${k}" aria-pressed="${S.vehicle === k}">${v.label}<small>${money(v.perKm)} / كم</small></button>`).join('')}</div>`;
+
 /* ---------- الواجهة: الشاشات ---------- */
 function authView() {
   const su = S.authMode === 'signup';
@@ -520,8 +565,13 @@ function authView() {
     ${su ? `<div class="roles" role="group" aria-label="نوع الحساب">
       <button data-role="customer" aria-pressed="${S.authRole === 'customer'}">زبون<small>بدي أطلب تاكسي</small></button>
       <button data-role="driver" aria-pressed="${S.authRole === 'driver'}">سائق<small>بدي استقبل طلبات</small></button></div>
-      <label>الاسم <input id="nm" autocomplete="name"></label>
-      <label>رقم الهاتف <input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" placeholder="+963..."></label>` : ''}
+      ${S.authRole === 'driver' ? `<div class="roles" role="group" aria-label="نوع المركبة">
+        <button data-authveh="car" aria-pressed="${S.authVehicle === 'car'}">سيارة</button>
+        <button data-authveh="motor" aria-pressed="${S.authVehicle === 'motor'}">دراجة نارية</button></div>` : ''}
+      <label>${S.authRole === 'driver' ? 'الاسم الكامل' : 'الاسم'} <input id="nm" autocomplete="name"></label>
+      <label>رقم الهاتف <input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" placeholder="+963..."></label>
+      ${S.authRole === 'driver' && S.authVehicle === 'car' ? `<label>نوع السيارة <input id="cm" placeholder="مثال: كيا ريو 2015"></label>
+        <label>رقم اللوحة <input id="pl"></label>` : ''}` : ''}
     <label>الإيميل <input id="em" type="email" dir="ltr" autocomplete="email"></label>
     <label>كلمة السر <span class="field"><input id="pw" type="${S.showPw ? 'text' : 'password'}" dir="ltr" autocomplete="${su ? 'new-password' : 'current-password'}">
       <button type="button" class="iconbtn eye" id="eye" aria-label="إظهار أو إخفاء كلمة السر">${svg('eye')}</button></span></label>
@@ -554,8 +604,8 @@ function customerView() {
       ontrip: 'الرحلة شغالة. سلامتك!'
     }[o.status];
     return `${stepper(o.status)}<div class="status ${o.status === 'searching' ? '' : 'ok'}">${msg}</div>
-      ${o.driverName ? person(o.driverName, 'سائقك', o.driverPhone) : ''}
-      ${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+      ${o.driverFirstName ? driverCard(o) : ''}
+      ${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
       ${o.status === 'searching' ? (S.confirmCancel
         ? `<div class="row"><button class="btn danger" data-act="cancelyes" ${S.busy ? 'disabled' : ''}>نعم، ألغي</button><button class="btn ghost" data-act="cancelno">رجوع</button></div>`
         : `<button class="btn ghost" data-act="cancel">إلغاء الطلب</button>`) : ''}`;
@@ -565,9 +615,10 @@ function customerView() {
     : S.km == null ? 'عم نحسب الطريق...' : '';
   const hist = S.orders.filter(x => x.status === 'done').sort((a, b) => ms(b) - ms(a)).slice(0, 3);
   return `<h2>وين رايح يا ${esc(S.profile.name)}؟</h2>
+    ${vehicleSel()}
     ${S.pickup ? tripCard(S.pickupName || 'عم نحدد العنوان...', S.dest ? (S.destName || 'عم نحدد العنوان...') : 'لسا ما حددت') : ''}
     ${step ? `<p class="hint">${step}</p>` : ''}
-    ${S.km != null ? fareBox(S.km) : ''}${errBox()}
+    ${S.km != null ? fareBox(S.km, S.vehicle) : ''}${errBox()}
     <div class="row">
       <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : 'اطلب تاكسي'}</button>
       ${!S.pickup ? `<button class="btn ghost" data-act="locate">${svg('locate')}موقعي</button>`
@@ -591,14 +642,14 @@ function driverView() {
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
     return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
       ${tripCard(o.pickupName, o.destName)}${errBox()}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
-    return `<h2>طلب جديد من ${esc(o.customerName)}</h2>${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+    return `<h2>طلب جديد من ${esc(o.customerName)}</h2>${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
       <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
       <button class="btn ghost" data-act="reject">رفض</button></div>`;
   return `<h2>أهلين ${esc(S.profile.name)}</h2>${stats}${toggle}${errBox()}
@@ -609,12 +660,13 @@ function driverView() {
 /* ---------- الرسم ---------- */
 function renderAuth() {
   const saved = {};
-  ['nm', 'ph', 'em', 'pw'].forEach(id => { const el = document.getElementById(id); if (el) saved[id] = el.value; });
+  ['nm', 'ph', 'em', 'pw', 'cm', 'pl'].forEach(id => { const el = document.getElementById(id); if (el) saved[id] = el.value; });
   const a = $('#auth');
   a.innerHTML = authView();
   Object.entries(saved).forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.value = v; });
   a.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
   a.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { S.authRole = b.dataset.role; renderAuth(); });
+  a.querySelectorAll('[data-authveh]').forEach(b => b.onclick = () => { S.authVehicle = b.dataset.authveh; renderAuth(); });
   const swap = $('#swap'); if (swap) swap.onclick = () => { S.authMode = S.authMode === 'login' ? 'signup' : 'login'; S.err = ''; renderAuth(); };
   const eye = $('#eye'); if (eye) eye.onclick = () => { S.showPw = !S.showPw; $('#pw').type = S.showPw ? 'text' : 'password'; };
   a.querySelectorAll('input').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') actions.login(); });
@@ -634,6 +686,7 @@ function render() {
   const p = $('#panel');
   p.innerHTML = S.profile.role === 'customer' ? customerView() : driverView();
   p.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
+  p.querySelectorAll('[data-veh]').forEach(b => b.onclick = () => { S.vehicle = b.dataset.veh; render(); });
   setTimeout(() => map.invalidateSize(), 0);
 }
 
@@ -657,6 +710,8 @@ if (configured) {
   });
 } else { S.booting = false; }
 render();
+addEventListener('resize', () => map.invalidateSize());
+addEventListener('load', () => setTimeout(() => map.invalidateSize(), 300));
 </script>
 </body>
 </html>
