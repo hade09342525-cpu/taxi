@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14313A">
+<title>يلا تاكسي</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root{
+    --bg:#EEF2F1; --panel:#FFFFFF; --soft:#F3F6F5; --ink:#14313A; --muted:#5B7077; --line:#DCE5E3;
+    --taxi:#F2B705; --taxi-ink:#3B2D00; --route:#D6452F; --ok:#1F7A5C; --err:#B3261E;
+    --shadow:0 10px 30px rgba(20,49,58,.18);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#0E1C1B; --panel:#162928; --soft:#1D3433; --ink:#E7F0EE; --muted:#9DB3AF; --line:#2A4442;
+           --taxi-ink:#2A2000; --err:#F2B8B5; --shadow:0 10px 30px rgba(0,0,0,.5); }
+  }
+  *{box-sizing:border-box;margin:0}
+  html,body{height:100%}
+  body{font-family:"Segoe UI","Noto Sans Arabic",Tahoma,system-ui,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6;overflow:hidden}
+  [hidden]{display:none!important}
+  svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+  button{font:inherit;color:inherit}
+  input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--taxi);outline-offset:2px}
+
+  /* الخريطة */
+  #map{position:fixed;inset:0;direction:ltr;z-index:0}
+  .leaflet-control-zoom{border:0!important;box-shadow:var(--shadow)!important}
+
+  /* الشريط العلوي */
+  .topbar{position:fixed;top:max(12px,env(safe-area-inset-top));inset-inline:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;z-index:1000;pointer-events:none}
+  .topbar>*{pointer-events:auto}
+  .chip{display:flex;align-items:center;gap:8px;background:var(--panel);border-radius:14px;padding:6px 10px;box-shadow:var(--shadow)}
+  .logo{width:30px;height:30px;flex:none}
+  .brand b{font-size:16px}
+  .avatar{width:30px;height:30px;border-radius:50%;background:var(--ink);color:#fff;display:grid;place-items:center;font-weight:700;font-size:14px}
+  .who{font-size:13px;line-height:1.2}
+  .who small{display:block;color:var(--muted);font-size:11px}
+  .seg{display:flex;background:var(--soft);border-radius:9px;padding:2px}
+  .seg button{border:0;background:none;padding:3px 9px;border-radius:7px;font-size:12px;cursor:pointer;color:var(--muted)}
+  .seg button[aria-pressed="true"]{background:var(--ink);color:#fff}
+  .iconbtn{border:0;background:var(--soft);width:32px;height:32px;border-radius:9px;display:grid;place-items:center;cursor:pointer}
+
+  /* اللوحة السفلية */
+  .sheet{position:fixed;z-index:1000;background:var(--panel);box-shadow:var(--shadow);
+         inset-inline:0;bottom:0;max-height:58dvh;overflow:auto;border-radius:24px 24px 0 0;
+         padding:0 18px calc(18px + env(safe-area-inset-bottom))}
+  .sheet::before{content:"";display:block;width:42px;height:5px;border-radius:3px;background:var(--line);margin:10px auto 12px;position:sticky;top:0}
+  @media (min-width:820px){
+    .sheet{inset-inline-start:16px;inset-inline-end:auto;width:410px;top:74px;bottom:16px;max-height:none;border-radius:22px;padding-bottom:18px}
+    .sheet::before{display:none}
+    .sheet>.body{padding-top:18px}
+  }
+  .body{display:grid;gap:14px;align-content:start}
+  h2{font-size:18px;line-height:1.35}
+  h3{font-size:13px;color:var(--muted);font-weight:600}
+  p.hint{color:var(--muted);font-size:14px}
+
+  /* أزرار وحقول */
+  .btn{display:flex;align-items:center;justify-content:center;gap:8px;font-weight:700;padding:13px 16px;border-radius:13px;border:0;cursor:pointer;background:var(--taxi);color:var(--taxi-ink);transition:transform .12s,opacity .12s}
+  .btn:active{transform:scale(.98)}
+  .btn.ghost{background:var(--soft);color:var(--ink);font-weight:600}
+  .btn.go{background:var(--ok);color:#fff}
+  .btn.danger{background:none;border:1px solid var(--err);color:var(--err)}
+  .btn.link{background:none;color:var(--muted);font-weight:600;padding:6px;text-decoration:underline}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .row{display:flex;gap:8px}.row>*{flex:1}
+  label{display:grid;gap:5px;font-size:13px;color:var(--muted);font-weight:600}
+  .field{position:relative}
+  input{width:100%;font:inherit;padding:12px 13px;border:1.5px solid var(--line);border-radius:12px;background:var(--soft);color:var(--ink)}
+  input:focus{border-color:var(--taxi)}
+  .field .eye{position:absolute;inset-inline-end:6px;top:50%;transform:translateY(-50%)}
+  .roles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .roles button{display:grid;gap:2px;justify-items:center;padding:12px 8px;border:1.5px solid var(--line);border-radius:13px;background:var(--soft);cursor:pointer;font-weight:700}
+  .roles button small{font-weight:400;color:var(--muted);font-size:12px}
+  .roles button[aria-pressed="true"]{border-color:var(--taxi);background:color-mix(in srgb,var(--taxi) 18%,var(--panel))}
+
+  /* بطاقات */
+  .status{padding:12px 14px;border-radius:13px;background:var(--soft);border-inline-start:4px solid var(--taxi);font-size:14.5px}
+  .status.ok{border-inline-start-color:var(--ok)}
+  .status.err{border-inline-start-color:var(--err);color:var(--err)}
+  .fare{border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .fare div{display:flex;justify-content:space-between;padding:9px 14px;font-size:14px}
+  .fare div+div{border-top:1px solid var(--line)}
+  .fare .total{background:var(--taxi);color:var(--taxi-ink);font-weight:800;font-size:17px}
+  .trip{display:grid;gap:0;background:var(--soft);border-radius:14px;padding:12px 14px}
+  .trip .pt{display:flex;gap:12px;align-items:flex-start}
+  .trip .d{width:12px;height:12px;border-radius:50%;margin-top:7px;flex:none;border:3px solid var(--panel);box-shadow:0 0 0 1.5px currentColor}
+  .trip .g{color:var(--ok);background:var(--ok)}.trip .r{color:var(--route);background:var(--route)}
+  .trip small{color:var(--muted);font-size:12px;display:block}
+  .trip p{font-size:14px;font-weight:600}
+  .trip .vl{width:2px;height:16px;background:var(--line);margin:2px 5px}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .stat{background:var(--soft);border-radius:14px;padding:12px 14px}
+  .stat small{color:var(--muted);font-size:12px}.stat b{display:block;font-size:18px}
+  .person{display:flex;align-items:center;gap:12px;background:var(--soft);border-radius:14px;padding:10px 12px}
+  .person .avatar{width:42px;height:42px;font-size:17px}
+  .person div:nth-child(2){flex:1;font-size:14px}.person small{color:var(--muted);display:block;font-size:12px}
+  .call{width:42px;height:42px;border-radius:50%;background:var(--ok);color:#fff;display:grid;place-items:center;text-decoration:none}
+  .hist{display:grid;gap:0;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .hist div{display:flex;justify-content:space-between;gap:8px;padding:10px 14px;font-size:13.5px}
+  .hist div+div{border-top:1px solid var(--line)}.hist small{color:var(--muted)}
+
+  /* مراحل الرحلة */
+  .steps{list-style:none;display:flex;padding:0}
+  .steps li{flex:1;display:grid;justify-items:center;gap:5px;font-size:11.5px;color:var(--muted);position:relative;text-align:center}
+  .steps i{width:22px;height:22px;border-radius:50%;background:var(--line);display:grid;place-items:center;position:relative;z-index:1;font-style:normal}
+  .steps li::before{content:"";position:absolute;top:10px;inset-inline-start:50%;width:100%;height:2px;background:var(--line)}
+  .steps li:last-child::before{display:none}
+  .steps li.done i,.steps li.cur i{background:var(--taxi)}
+  .steps li.done::before{background:var(--taxi)}
+  .steps li.cur{color:var(--ink);font-weight:700}
+  .steps li.cur i::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--taxi-ink);animation:pulse 1.4s infinite}
+  .steps li.done i::after{content:"";width:8px;height:5px;border:solid var(--taxi-ink);border-width:0 0 2px 2px;transform:rotate(-45deg) translate(1px,-1px)}
+  @keyframes pulse{50%{transform:scale(.45);opacity:.6}}
+
+  /* دبابيس الخريطة */
+  .pin{width:20px;height:20px;border-radius:50%;border:4px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+
+  /* تنبيه */
+  #toast{position:fixed;z-index:3000;top:70px;left:50%;transform:translate(-50%,-20px);background:var(--ink);color:#fff;padding:10px 18px;border-radius:12px;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:.25s;max-width:90vw;font-size:14px}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+  #toast.bad{background:var(--err);color:#fff}
+
+  /* شاشة التحميل */
+  #splash{position:fixed;inset:0;z-index:4000;background:var(--ink);display:grid;place-items:center;gap:14px;align-content:center;color:#fff}
+  .spin{width:28px;height:28px;border:3px solid rgba(255,255,255,.25);border-top-color:var(--taxi);border-radius:50%;animation:rot .8s linear infinite}
+  @keyframes rot{to{transform:rotate(360deg)}}
+
+  /* شاشة الدخول */
+  #auth{position:fixed;inset:0;z-index:2000;overflow:auto;background:var(--bg);display:grid}
+  @media (min-width:900px){#auth{grid-template-columns:1.1fr 1fr}}
+  .hero{background:linear-gradient(160deg,#14313A 0%,#1D4752 100%);color:#fff;padding:28px 24px 34px;display:grid;align-content:center;gap:18px;position:relative;overflow:hidden}
+  .hero::after{content:"";position:absolute;inset-inline-end:-120px;bottom:-120px;width:340px;height:340px;border-radius:50%;border:44px solid rgba(242,183,5,.14)}
+  .hero .brand{display:flex;gap:10px;align-items:center;font-size:20px;font-weight:800}
+  .hero h1{font-size:clamp(26px,5vw,40px);line-height:1.25;max-width:14ch}
+  .hero h1 em{font-style:normal;color:var(--taxi)}
+  .hero ul{list-style:none;padding:0;display:grid;gap:10px;font-size:14.5px;color:#CFE0DD;position:relative;z-index:1}
+  .hero li{display:flex;gap:10px;align-items:center}
+  .hero li svg{color:var(--taxi)}
+  .authcard{padding:24px 20px 36px;display:grid;align-content:center;justify-items:center}
+  .authcard .body{width:min(100%,400px)}
+  @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+
+<div id="splash"><svg class="logo" style="width:56px;height:56px" viewBox="0 0 32 32" aria-hidden="true"><use href="#logo"/></svg><div class="spin" role="status" aria-label="جاري التحميل"></div></div>
+
+<!-- رموز SVG -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="logo" viewBox="0 0 32 32">
+    <rect width="32" height="32" rx="9" fill="#F2B705"/>
+    <rect x="13" y="6" width="6" height="3.2" rx="1.6" fill="#14313A"/>
+    <path d="M9.5 15.5l1.6-4.3h9.8l1.6 4.3z" fill="#14313A"/>
+    <rect x="6" y="15" width="20" height="8" rx="3" fill="#14313A"/>
+    <circle cx="11" cy="23.2" r="2.3" fill="#F2B705" stroke="#14313A" stroke-width="1.8"/>
+    <circle cx="21" cy="23.2" r="2.3" fill="#F2B705" stroke="#14313A" stroke-width="1.8"/>
+  </symbol>
+</svg>
+
+<div id="auth" hidden></div>
+
+<div class="topbar" id="topbar" hidden>
+  <div class="chip brand"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><use href="#logo"/></svg><b>يلا تاكسي</b></div>
+  <div class="row" style="flex:none;gap:8px">
+    <div class="chip seg" role="group" aria-label="العملة">
+      <button id="curNew" aria-pressed="true">جديدة</button>
+      <button id="curOld" aria-pressed="false">قديمة</button>
+    </div>
+    <div class="chip">
+      <div class="avatar" id="av"></div>
+      <div class="who" id="who"></div>
+      <button class="iconbtn" id="logout" aria-label="تسجيل الخروج" title="تسجيل الخروج">
+        <svg class="i" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+      </button>
+    </div>
+  </div>
+</div>
+
+<div id="map" aria-label="الخريطة"></div>
+<section class="sheet" id="sheet" hidden aria-live="polite"><div class="body" id="panel"></div></section>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, getDoc, addDoc, collection, query, where, onSnapshot, updateDoc, runTransaction, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+/* ================= إعدادات Firebase: الصق إعدادات مشروعك هون ================= */
+const firebaseConfig = {
+  apiKey: "AIzaSyALXMeCKV8SEqrVIBReR0FU5TaCYot-_MQ",
+  authDomain: "taxi-d0149.firebaseapp.com",
+  projectId: "taxi-d0149",
+  appId: "1:804355615226:web:040ecd9bf1bcfdd64b5c43"
+};
+/* ============================================================================ */
+
+const configured = !firebaseConfig.apiKey.startsWith("YOUR");
+let auth, db;
+if (configured) {
+  const app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+}
+
+/* ---------- التسعير ---------- */
+const BASE_NEW = 75;     // المتر الثابت = 7500 قديمة
+const PER_KM_NEW = 250;  // الكيلو = 25000 قديمة
+const fareNew = km => Math.round((BASE_NEW + PER_KM_NEW * km) / 5) * 5;
+
+/* ---------- الأيقونات ---------- */
+const ic = {
+  pin:'<path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  bolt:'<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>',
+  tag:'<path d="M20 12l-8 8-9-9V3h8z"/><circle cx="7.5" cy="7.5" r="1.2"/>',
+  map:'<path d="M9 4L3 6v14l6-2 6 2 6-2V4l-6 2z"/><path d="M9 4v14M15 6v14"/>',
+  phone:'<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z"/>',
+  locate:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>',
+  eye:'<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>',
+  power:'<path d="M18.4 6.6a9 9 0 1 1-12.8 0M12 2v10"/>'
+};
+const svg = (n, extra = '') => `<svg class="i" viewBox="0 0 24 24" ${extra} aria-hidden="true">${ic[n]}</svg>`;
+const logo = (s = 30) => `<svg class="logo" style="width:${s}px;height:${s}px" viewBox="0 0 32 32" aria-hidden="true"><use href="#logo"/></svg>`;
+
+/* ---------- الحالة ---------- */
+const ACTIVE = ['searching', 'accepted', 'ontrip'];
+const S = {
+  booting: true, currency: 'new', user: null, profile: null, signingUp: false,
+  authMode: 'login', authRole: 'customer', err: '', showPw: false,
+  pickup: null, dest: null, pickupName: '', destName: '', km: null,
+  orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
+  available: false, drawnId: null, busy: false, confirmCancel: false, audio: null
+};
+let unsubs = [], prevOpen = new Set(), lastStatus = {};
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money = n => (S.currency === 'new' ? n : n * 100).toLocaleString('en-US') + ' ل.س';
+const ms = o => o.createdAt?.toMillis?.() ?? Date.now();
+const latest = list => [...list].sort((a, b) => ms(b) - ms(a))[0] || null;
+const wide = () => innerWidth >= 820;
+
+/* ---------- تنبيهات وصوت ---------- */
+let toastT;
+function toast(msg, bad = false) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(toastT); toastT = setTimeout(() => t.className = '', 3800);
+}
+function beep() {
+  try {
+    const c = S.audio, o = c.createOscillator(), g = c.createGain();
+    o.connect(g); g.connect(c.destination); o.frequency.value = 880;
+    g.gain.setValueAtTime(.001, c.currentTime);
+    g.gain.exponentialRampToValueAtTime(.25, c.currentTime + .03);
+    g.gain.exponentialRampToValueAtTime(.001, c.currentTime + .6);
+    o.start(); o.stop(c.currentTime + .6);
+  } catch (e) {}
+  navigator.vibrate?.([200, 100, 200]);
+}
+
+/* ---------- الخريطة ---------- */
+const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+const map = L.map('map', { zoomControl: false }).setView([33.5138, 36.2765], 13);
+L.control.zoom({ position: 'bottomleft' }).addTo(map);
+L.tileLayer(`https://{s}.basemaps.cartocdn.com/rastertiles/${dark ? 'dark_all' : 'voyager'}/{z}/{x}/{y}{r}.png`,
+  { maxZoom: 19, subdomains: 'abcd', attribution: '© OpenStreetMap © CARTO' }).addTo(map);
+const layers = L.layerGroup().addTo(map);
+const pin = c => L.divIcon({ className: '', html: `<div class="pin" style="background:${c}"></div>`, iconSize: [20, 20], iconAnchor: [10, 10] });
+
+function fit(bounds) {
+  map.fitBounds(bounds, wide()
+    ? { paddingTopLeft: [70, 90], paddingBottomRight: [460, 70], maxZoom: 16 }
+    : { paddingTopLeft: [40, 90], paddingBottomRight: [40, Math.round(innerHeight * .5)], maxZoom: 16 });
+}
+
+function clearSelection() {
+  layers.clearLayers();
+  S.pickup = S.dest = S.km = null; S.pickupName = S.destName = '';
+}
+
+function haversine(a, b) {
+  const R = 6371, r = x => x * Math.PI / 180;
+  const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+const geoCache = new Map();
+async function placeName(p) {
+  const k = p.lat.toFixed(4) + ',' + p.lng.toFixed(4);
+  if (geoCache.has(k)) return geoCache.get(k);
+  let name = 'نقطة على الخريطة';
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&accept-language=ar&lat=${p.lat}&lon=${p.lng}`);
+    const a = (await r.json()).address || {};
+    name = [a.road || a.pedestrian || a.neighbourhood, a.suburb || a.city_district || a.city || a.town].filter(Boolean).join('، ') || name;
+  } catch (e) {}
+  geoCache.set(k, name);
+  return name;
+}
+
+async function computeRoute() {
+  const a = S.pickup, b = S.dest;
+  let km = haversine(a, b) * 1.3, coords = [[a.lat, a.lng], [b.lat, b.lng]];
+  try {
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`);
+    const j = await r.json();
+    if (j.routes?.[0]) {
+      km = j.routes[0].distance / 1000;
+      coords = j.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
+    }
+  } catch (e) { /* تقدير الخط المستقيم */ }
+  if (!S.dest) return;
+  S.km = km;
+  fit(L.polyline(coords, { color: '#D6452F', weight: 5, opacity: .9 }).addTo(layers).getBounds());
+  render();
+}
+
+function setPoint(p) {
+  if (!S.pickup) {
+    S.pickup = p; L.marker([p.lat, p.lng], { icon: pin('#1F7A5C') }).addTo(layers);
+    placeName(p).then(n => { S.pickupName = n; render(); });
+  } else if (!S.dest) {
+    S.dest = p; L.marker([p.lat, p.lng], { icon: pin('#D6452F') }).addTo(layers);
+    placeName(p).then(n => { S.destName = n; render(); });
+    computeRoute();
+  }
+  render();
+}
+
+map.on('click', e => {
+  if (S.profile?.role !== 'customer' || visibleOrder() || (S.pickup && S.dest)) return;
+  setPoint({ lat: e.latlng.lat, lng: e.latlng.lng });
+});
+
+function drawOrder(o) {
+  layers.clearLayers(); S.pickup = S.dest = S.km = null;
+  const a = [o.pickup.lat, o.pickup.lng], b = [o.dest.lat, o.dest.lng];
+  L.marker(a, { icon: pin('#1F7A5C') }).addTo(layers);
+  L.marker(b, { icon: pin('#D6452F') }).addTo(layers);
+  fit(L.polyline([a, b], { color: '#D6452F', weight: 4, dashArray: '8 8' }).addTo(layers).getBounds());
+}
+
+/* ---------- أي طلب نعرض الحين؟ ---------- */
+function visibleOrder() {
+  const o = S.myOrder;
+  if (o && ACTIVE.includes(o.status)) return o;
+  if (o && o.status === 'done' && o.id !== S.dismissed) return o;
+  if (S.profile?.role === 'driver' && S.available) return S.open.find(x => !S.skipped.has(x.id)) || null;
+  return null;
+}
+
+function syncMap() {
+  const o = visibleOrder();
+  if (o && S.drawnId !== o.id) { drawOrder(o); S.drawnId = o.id; }
+  else if (!o && S.drawnId) { clearSelection(); S.drawnId = null; }
+}
+
+/* ---------- Firebase ---------- */
+function onErr(e) { console.error(e); S.err = 'صار خطأ بالاتصال. تأكد من الإنترنت وقواعد Firestore.'; S.busy = false; render(); }
+
+function stopListeners() { unsubs.forEach(u => u()); unsubs = []; S.orders = []; S.myOrder = null; S.open = []; S.drawnId = null; prevOpen = new Set(); lastStatus = {}; }
+
+const statusMsg = { accepted: 'السائق قبل طلبك وهو بالطريق إلك', ontrip: 'بدأت الرحلة. سلامتك!', done: 'وصلت بالسلامة' };
+
+function startListeners() {
+  stopListeners();
+  const field = S.profile.role === 'customer' ? 'customerId' : 'driverId';
+  unsubs.push(onSnapshot(query(collection(db, 'orders'), where(field, '==', S.user.uid)), snap => {
+    S.orders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    S.myOrder = latest(S.orders);
+    const o = S.myOrder;
+    if (o && S.profile.role === 'customer' && lastStatus[o.id] && lastStatus[o.id] !== o.status && statusMsg[o.status]) toast(statusMsg[o.status]);
+    S.orders.forEach(x => lastStatus[x.id] = x.status);
+    syncMap(); render();
+  }, onErr));
+  if (S.profile.role === 'driver') {
+    unsubs.push(onSnapshot(query(collection(db, 'orders'), where('status', '==', 'searching')), snap => {
+      S.open = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(a) - ms(b));
+      const fresh = S.open.filter(o => !prevOpen.has(o.id) && !S.skipped.has(o.id));
+      if (S.available && fresh.length && prevOpen.size + fresh.length > 0 && !(S.myOrder && ACTIVE.includes(S.myOrder.status))) { beep(); toast('وصلك طلب جديد'); }
+      prevOpen = new Set(S.open.map(o => o.id));
+      syncMap(); render();
+    }, onErr));
+  }
+}
+
+const authMsg = c => ({
+  'auth/email-already-in-use': 'هالإيميل مسجّل من قبل. جرّب تسجيل الدخول.',
+  'auth/invalid-credential': 'الإيميل أو كلمة السر غلط.',
+  'auth/invalid-email': 'الإيميل مكتوب غلط.',
+  'auth/weak-password': 'كلمة السر ضعيفة. استخدم 6 أحرف على الأقل.',
+  'auth/missing-password': 'اكتب كلمة السر.',
+  'auth/too-many-requests': 'محاولات كتيرة. استنى شوي وجرّب مرة تانية.'
+}[c] || 'ما زبطت العملية. جرّب مرة تانية.');
+
+async function submitAuth() {
+  const email = $('#em').value.trim(), pass = $('#pw').value;
+  S.err = '';
+  try {
+    if (S.authMode === 'signup') {
+      const name = $('#nm').value.trim(), phone = $('#ph').value.trim();
+      if (name.length < 2) { S.err = 'اكتب اسمك.'; render(); return; }
+      if (!/^\+?[0-9\s-]{8,15}$/.test(phone)) { S.err = 'رقم الهاتف مكتوب غلط.'; render(); return; }
+      S.signingUp = true; S.busy = true; render();
+      const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      const profile = { name, phone, role: S.authRole };
+      await setDoc(doc(db, 'users', cred.user.uid), profile);
+      S.signingUp = false;
+      S.user = cred.user; S.profile = profile;
+      startListeners();
+    } else {
+      S.busy = true; render();
+      await signInWithEmailAndPassword(auth, email, pass);
+    }
+  } catch (e) { S.signingUp = false; S.err = authMsg(e.code); }
+  S.busy = false; render();
+}
+
+async function act(fn) {
+  if (S.busy) return;
+  S.busy = true; S.err = ''; render();
+  try { await fn(); } catch (e) {
+    console.error(e);
+    S.err = e.message === 'taken' ? 'سبقك سائق تاني على هالطلب.' : 'ما زبطت العملية. جرّب مرة تانية.';
+    toast(S.err, true);
+  }
+  S.busy = false; render();
+}
+
+const orderRef = id => doc(db, 'orders', id);
+
+const actions = {
+  login: submitAuth,
+  order: () => act(async () => {
+    const [pn, dn] = [S.pickupName || await placeName(S.pickup), S.destName || await placeName(S.dest)];
+    await addDoc(collection(db, 'orders'), {
+      customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
+      pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, km: S.km, fareNew: fareNew(S.km),
+      status: 'searching', createdAt: serverTimestamp()
+    });
+  }),
+  cancel: () => { S.confirmCancel = true; render(); },
+  cancelno: () => { S.confirmCancel = false; render(); },
+  cancelyes: () => { S.confirmCancel = false; act(() => updateDoc(orderRef(S.myOrder.id), { status: 'cancelled' })); },
+  accept: () => act(async () => {
+    const id = visibleOrder().id;
+    await runTransaction(db, async tx => {
+      const snap = await tx.get(orderRef(id));
+      if (!snap.exists() || snap.data().status !== 'searching') throw new Error('taken');
+      tx.update(orderRef(id), { status: 'accepted', driverId: S.user.uid, driverName: S.profile.name, driverPhone: S.profile.phone });
+    });
+  }),
+  reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
+  start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
+  end: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'done' })),
+  dismiss: () => { S.dismissed = S.myOrder.id; syncMap(); render(); },
+  reset: () => { clearSelection(); render(); },
+  locate: () => {
+    if (!navigator.geolocation) { toast('المتصفح ما بيدعم تحديد الموقع', true); return; }
+    navigator.geolocation.getCurrentPosition(pos => {
+      const p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      map.setView([p.lat, p.lng], 16);
+      if (!S.pickup) setPoint(p);
+    }, () => toast('ما قدرنا نحدد موقعك. فعّل الموقع من إعدادات المتصفح.', true), { enableHighAccuracy: true, timeout: 10000 });
+  },
+  avail: () => {
+    S.available = !S.available;
+    if (S.available && !S.audio) { try { S.audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    prevOpen = new Set(S.open.map(o => o.id));
+    syncMap(); render();
+  }
+};
+
+/* ---------- الواجهة: قطع صغيرة ---------- */
+const errBox = () => S.err ? `<div class="status err" role="alert">${esc(S.err)}</div>` : '';
+const initial = n => esc((n || '?').trim().charAt(0));
+
+function fareBox(km) {
+  return `<div class="fare">
+    <div><span>المسافة</span><span>${km.toFixed(1)} كم</span></div>
+    <div><span>المتر (ثابت)</span><span>${money(BASE_NEW)}</span></div>
+    <div><span>${money(PER_KM_NEW)} × ${km.toFixed(1)} كم</span><span>${money(Math.round(PER_KM_NEW * km))}</span></div>
+    <div class="total"><span>الأجرة التقريبية</span><span>${money(fareNew(km))}</span></div>
+  </div>`;
+}
+
+function tripCard(from, to) {
+  return `<div class="trip">
+    <div class="pt"><b class="d g"></b><div><small>الانطلاق</small><p>${esc(from || 'نقطة على الخريطة')}</p></div></div>
+    <div class="vl"></div>
+    <div class="pt"><b class="d r"></b><div><small>الوجهة</small><p>${esc(to || 'نقطة على الخريطة')}</p></div></div>
+  </div>`;
+}
+
+function stepper(status) {
+  const idx = { searching: 0, accepted: 1, ontrip: 2, done: 3 }[status];
+  const labels = ['بحث عن سائق', 'السائق بالطريق', 'بالرحلة', 'وصلت'];
+  return `<ol class="steps" aria-label="مراحل الرحلة">${labels.map((l, i) =>
+    `<li class="${i < idx ? 'done' : i === idx ? 'cur' : ''}"><i></i><span>${l}</span></li>`).join('')}</ol>`;
+}
+
+const person = (name, role, phone) => `<div class="person">
+  <div class="avatar">${initial(name)}</div>
+  <div>${esc(name)}<small>${role}</small></div>
+  <a class="call" href="tel:${esc(phone)}" aria-label="اتصال بـ ${esc(name)}">${svg('phone')}</a></div>`;
+
+/* ---------- الواجهة: الشاشات ---------- */
+function authView() {
+  const su = S.authMode === 'signup';
+  const form = !configured
+    ? `<h2>باقي ربط Firebase</h2>
+       <p class="hint">افتح الملف وبدّل القيم داخل <code>firebaseConfig</code> بإعدادات مشروعك من Firebase، ثم افتح الصفحة من جديد.</p>`
+    : `<h2>${su ? 'أنشئ حسابك' : 'أهلين فيك'}</h2>
+    <p class="hint">${su ? 'اختار نوع الحساب وعبّي بياناتك.' : 'سجّل دخولك لتكمل.'}</p>
+    ${su ? `<div class="roles" role="group" aria-label="نوع الحساب">
+      <button data-role="customer" aria-pressed="${S.authRole === 'customer'}">زبون<small>بدي أطلب تاكسي</small></button>
+      <button data-role="driver" aria-pressed="${S.authRole === 'driver'}">سائق<small>بدي استقبل طلبات</small></button></div>
+      <label>الاسم <input id="nm" autocomplete="name"></label>
+      <label>رقم الهاتف <input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" placeholder="+963..."></label>` : ''}
+    <label>الإيميل <input id="em" type="email" dir="ltr" autocomplete="email"></label>
+    <label>كلمة السر <span class="field"><input id="pw" type="${S.showPw ? 'text' : 'password'}" dir="ltr" autocomplete="${su ? 'new-password' : 'current-password'}">
+      <button type="button" class="iconbtn eye" id="eye" aria-label="إظهار أو إخفاء كلمة السر">${svg('eye')}</button></span></label>
+    ${errBox()}
+    <button class="btn" data-act="login" ${S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : su ? 'إنشاء الحساب' : 'دخول'}</button>
+    <button class="btn link" id="swap">${su ? 'عندي حساب. دخول' : 'ما عندي حساب. إنشاء حساب'}</button>`;
+  return `<div class="hero">
+      <div class="brand">${logo(40)}يلا تاكسي</div>
+      <h1>مشوارك <em>بنقرة وحدة</em></h1>
+      <ul>
+        <li>${svg('tag')}أجرة واضحة ومفصّلة قبل ما تطلب</li>
+        <li>${svg('bolt')}الطلب بيوصل للسائق مباشرة</li>
+        <li>${svg('map')}حدد مشوارك على الخريطة بسهولة</li>
+      </ul>
+    </div>
+    <div class="authcard"><div class="body">${form}</div></div>`;
+}
+
+function customerView() {
+  const o = visibleOrder();
+  if (o && o.status === 'done')
+    return `${stepper('done')}<h2>وصلت بالسلامة</h2>
+      <div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareNew)}</b></div>
+      ${tripCard(o.pickupName, o.destName)}
+      <button class="btn" data-act="dismiss">رحلة جديدة</button>`;
+  if (o) {
+    const msg = {
+      searching: 'عم ندور على سائق قريب منك...',
+      accepted: 'السائق قبل طلبك وهو بالطريق إلك.',
+      ontrip: 'الرحلة شغالة. سلامتك!'
+    }[o.status];
+    return `${stepper(o.status)}<div class="status ${o.status === 'searching' ? '' : 'ok'}">${msg}</div>
+      ${o.driverName ? person(o.driverName, 'سائقك', o.driverPhone) : ''}
+      ${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+      ${o.status === 'searching' ? (S.confirmCancel
+        ? `<div class="row"><button class="btn danger" data-act="cancelyes" ${S.busy ? 'disabled' : ''}>نعم، ألغي</button><button class="btn ghost" data-act="cancelno">رجوع</button></div>`
+        : `<button class="btn ghost" data-act="cancel">إلغاء الطلب</button>`) : ''}`;
+  }
+  const step = !S.pickup ? 'اضغط على الخريطة لتحديد نقطة الانطلاق، أو استخدم موقعك الحالي.'
+    : !S.dest ? 'الحين اضغط على الخريطة لتحديد الوجهة.'
+    : S.km == null ? 'عم نحسب الطريق...' : '';
+  const hist = S.orders.filter(x => x.status === 'done').sort((a, b) => ms(b) - ms(a)).slice(0, 3);
+  return `<h2>وين رايح يا ${esc(S.profile.name)}؟</h2>
+    ${S.pickup ? tripCard(S.pickupName || 'عم نحدد العنوان...', S.dest ? (S.destName || 'عم نحدد العنوان...') : 'لسا ما حددت') : ''}
+    ${step ? `<p class="hint">${step}</p>` : ''}
+    ${S.km != null ? fareBox(S.km) : ''}${errBox()}
+    <div class="row">
+      <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : 'اطلب تاكسي'}</button>
+      ${!S.pickup ? `<button class="btn ghost" data-act="locate">${svg('locate')}موقعي</button>`
+        : `<button class="btn ghost" data-act="reset">إعادة التحديد</button>`}
+    </div>
+    ${hist.length && !S.pickup ? `<h3>آخر رحلاتك</h3><div class="hist">${hist.map(h =>
+      `<div><span>${esc(h.destName || 'رحلة')}<br><small>${new Date(ms(h)).toLocaleDateString('ar', { day: 'numeric', month: 'short' })}</small></span><b>${money(h.fareNew)}</b></div>`).join('')}</div>` : ''}`;
+}
+
+function driverView() {
+  const o = visibleOrder();
+  const today = new Date().toDateString();
+  const dn = S.orders.filter(x => x.status === 'done' && new Date(ms(x)).toDateString() === today);
+  const stats = `<div class="stats"><div class="stat"><small>رحلات اليوم</small><b>${dn.length}</b></div>
+    <div class="stat"><small>أرباح اليوم</small><b>${money(dn.reduce((s, x) => s + (x.fareNew || 0), 0))}</b></div></div>`;
+  const toggle = `<button class="btn ${S.available ? 'ghost' : ''}" data-act="avail">${svg('power')}${S.available ? 'أنا متاح (اضغط للإيقاف)' : 'ابدأ استقبال الطلبات'}</button>`;
+  const mine = o && o.driverId === S.user.uid;
+
+  if (mine && o.status === 'done')
+    return `${stepper('done')}<div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareNew)}</b></div>${tripCard(o.pickupName, o.destName)}
+      <button class="btn" data-act="dismiss">تمام</button>`;
+  if (mine && o.status === 'accepted')
+    return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
+      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+      <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
+  if (mine && o.status === 'ontrip')
+    return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
+      ${tripCard(o.pickupName, o.destName)}${errBox()}
+      <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
+  if (o)
+    return `<h2>طلب جديد من ${esc(o.customerName)}</h2>${tripCard(o.pickupName, o.destName)}${fareBox(o.km)}${errBox()}
+      <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
+      <button class="btn ghost" data-act="reject">رفض</button></div>`;
+  return `<h2>أهلين ${esc(S.profile.name)}</h2>${stats}${toggle}${errBox()}
+    ${S.available ? '<div class="status">ما في طلبات حالياً. منبلغك أول ما يجي طلب.</div>'
+      : '<p class="hint">فعّل الاستقبال لتوصلك طلبات الزبائن.</p>'}`;
+}
+
+/* ---------- الرسم ---------- */
+function renderAuth() {
+  const saved = {};
+  ['nm', 'ph', 'em', 'pw'].forEach(id => { const el = document.getElementById(id); if (el) saved[id] = el.value; });
+  const a = $('#auth');
+  a.innerHTML = authView();
+  Object.entries(saved).forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.value = v; });
+  a.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
+  a.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { S.authRole = b.dataset.role; renderAuth(); });
+  const swap = $('#swap'); if (swap) swap.onclick = () => { S.authMode = S.authMode === 'login' ? 'signup' : 'login'; S.err = ''; renderAuth(); };
+  const eye = $('#eye'); if (eye) eye.onclick = () => { S.showPw = !S.showPw; $('#pw').type = S.showPw ? 'text' : 'password'; };
+  a.querySelectorAll('input').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') actions.login(); });
+}
+
+function render() {
+  $('#splash').hidden = !S.booting;
+  const inApp = !!S.profile && !S.booting;
+  $('#auth').hidden = inApp || S.booting;
+  $('#topbar').hidden = !inApp;
+  $('#sheet').hidden = !inApp;
+  $('#curNew').setAttribute('aria-pressed', S.currency === 'new');
+  $('#curOld').setAttribute('aria-pressed', S.currency === 'old');
+  if (!inApp) { if (!S.booting) renderAuth(); return; }
+  $('#av').textContent = (S.profile.name || '?').trim().charAt(0);
+  $('#who').innerHTML = `${esc(S.profile.name)}<small>${S.profile.role === 'driver' ? 'سائق' : 'زبون'}</small>`;
+  const p = $('#panel');
+  p.innerHTML = S.profile.role === 'customer' ? customerView() : driverView();
+  p.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
+  setTimeout(() => map.invalidateSize(), 0);
+}
+
+$('#curNew').onclick = () => { S.currency = 'new'; render(); };
+$('#curOld').onclick = () => { S.currency = 'old'; render(); };
+$('#logout').onclick = async () => {
+  stopListeners(); clearSelection();
+  S.profile = S.user = null; S.available = false; S.dismissed = null; S.skipped.clear(); S.err = '';
+  await signOut(auth); render();
+};
+
+if (configured) {
+  onAuthStateChanged(auth, async user => {
+    if (S.signingUp) return;
+    if (!user) { S.user = S.profile = null; S.booting = false; render(); return; }
+    try {
+      const snap = await getDoc(doc(db, 'users', user.uid));
+      if (snap.exists()) { S.user = user; S.profile = snap.data(); startListeners(); }
+    } catch (e) { onErr(e); }
+    S.booting = false; render();
+  });
+} else { S.booting = false; }
+render();
+</script>
+</body>
+</html>
