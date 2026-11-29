@@ -331,7 +331,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, onAuthStateChanged, signOut }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, collection, query, where, onSnapshot, updateDoc, runTransaction, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
@@ -902,6 +902,19 @@ const orderRef = id => doc(db, 'orders', id);
 
 const actions = {
   login: submitAuth,
+  forgot: async () => {
+    const email = ($('#em')?.value || '').trim();
+    S.err = ''; S.info = '';
+    if (!email) { S.err = 'اكتب إيميلك بخانة الإيميل أولاً، وبعدها اضغط "نسيت كلمة السر".'; renderAuth(); return; }
+    try {
+      S.busy = true; renderAuth();
+      await sendPasswordResetEmail(auth, email);
+      S.info = 'انبعت رابط تغيير كلمة السر لإيميلك. شيك على الوارد وعلى السبام.';
+    } catch (e) {
+      S.err = { 'auth/invalid-email': 'الإيميل مكتوب غلط.', 'auth/missing-email': 'اكتب إيميلك أولاً.', 'auth/too-many-requests': 'محاولات كتيرة. استنى شوي وجرّب مرة تانية.' }[e.code] || 'ما قدرنا نبعت الرابط. جرّب مرة تانية.';
+    }
+    S.busy = false; renderAuth();
+  },
   confirm: () => {
     if (!M) return;
     const c = M.center();
@@ -1066,7 +1079,8 @@ function authView() {
     <label>الإيميل <input id="em" type="email" dir="ltr" autocomplete="email"></label>
     <label>كلمة السر <span class="field"><input id="pw" type="${S.showPw ? 'text' : 'password'}" dir="ltr" autocomplete="${su ? 'new-password' : 'current-password'}">
       <button type="button" class="iconbtn eye" id="eye" aria-label="إظهار أو إخفاء كلمة السر">${svg('eye')}</button></span></label>
-    ${errBox()}
+    ${!su ? '<button type="button" class="btn link" data-act="forgot" style="justify-self:start;padding:0">نسيت كلمة السر؟</button>' : ''}
+    ${errBox()}${S.info ? `<div class="status ok" role="status">${esc(S.info)}</div>` : ''}
     <button class="btn" data-act="login" ${S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : su ? 'إنشاء الحساب' : 'دخول'}</button>
     <button class="btn link" id="swap">${su ? 'عندي حساب. دخول' : 'ما عندي حساب. إنشاء حساب'}</button>`;
   return `<div class="hero">
@@ -1436,7 +1450,7 @@ function renderAuth() {
   a.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
   a.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { S.authRole = b.dataset.role; renderAuth(); });
   a.querySelectorAll('[data-authveh]').forEach(b => b.onclick = () => { S.authVehicle = b.dataset.authveh; renderAuth(); });
-  const swap = $('#swap'); if (swap) swap.onclick = () => { S.authMode = S.authMode === 'login' ? 'signup' : 'login'; S.err = ''; renderAuth(); };
+  const swap = $('#swap'); if (swap) swap.onclick = () => { S.authMode = S.authMode === 'login' ? 'signup' : 'login'; S.err = ''; S.info = ''; renderAuth(); };
   const eye = $('#eye'); if (eye) eye.onclick = () => { S.showPw = !S.showPw; $('#pw').type = S.showPw ? 'text' : 'password'; };
   a.querySelectorAll('input').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') actions.login(); });
 }
