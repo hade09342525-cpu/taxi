@@ -310,13 +310,23 @@ const S = {
   booting: true, currency: 'new', user: null, profile: null, signingUp: false,
   authMode: 'login', authRole: 'customer', authVehicle: 'car', vehicle: 'car', err: '', showPw: false,
   pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, centerName: '',
-  q: '', results: [], shownFare: undefined,
+  q: '', results: [], shownFare: undefined, routeDurationMin: null, routeSteps: [], routeOptions: [], selectedRoute: 0,
   orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
   available: false, busy: false, confirmCancel: false, audio: null
 };
 let unsubs = [], prevOpen = new Set(), lastStatus = {}, paintKey = '';
 let M = null, gmFailed = false;
 let watchId = null, lastSent = 0;
+let tripOdo = { id: null, total: 0, last: null, track: [], lastWrite: 0 };
+const kmText = n => `${Math.max(0, Number(n)||0).toFixed(2)} كم`;
+function restoreOdometer(o) {
+  if (!o || o.status !== 'ontrip' || tripOdo.id === o.id) return;
+  tripOdo = { id:o.id, total:Number(o.tripDistanceKm)||0, last:o.lastTripPoint || o.driverLoc || null, track:Array.isArray(o.tripTrack)?o.tripTrack:[], lastWrite:0 };
+}
+function odometerBox(o) {
+  const km = Number(o?.tripDistanceKm ?? (tripOdo.id===o?.id ? tripOdo.total : 0)) || 0;
+  return `<div class="stats"><div class="stat"><small>المسافة الفعلية</small><b>${kmText(km)}</b></div><div class="stat"><small>المسافة التقديرية</small><b>${kmText(o?.km)}</b></div><div class="stat"><small>حالة العداد</small><b>${o?.status==='ontrip'?'يعمل الآن':'متوقف'}</b></div></div>`;
+}
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -361,10 +371,32 @@ function beep() {
    ===================================================================== */
 const dark = matchMedia('(prefers-color-scheme: dark)').matches;
 const START = { lat: 33.5138, lng: 36.2765 };
+// نطاق سوريا التقريبي: حدود عرض الخريطة + مضلع تحقق يمنع اختيار مواقع خارج البلد.
+const SYRIA_BOUNDS = [[32.0, 35.4], [37.5, 42.6]];
+const SYRIA_POLYGON = [
+  [35.95,35.72],[36.45,36.05],[36.70,36.55],[36.85,37.25],[37.10,38.05],
+  [37.20,39.00],[37.25,40.15],[37.10,41.25],[37.05,42.20],[36.40,42.35],
+  [35.65,42.30],[34.95,42.30],[34.45,42.15],[33.95,41.95],[33.45,41.15],
+  [32.95,40.45],[32.55,39.65],[32.30,38.90],[32.30,37.70],[32.45,36.75],
+  [33.05,36.20],[33.45,35.75],[34.25,35.62],[35.10,35.70]
+];
+function inSyria(p) {
+  if (!p || p.lat < SYRIA_BOUNDS[0][0] || p.lat > SYRIA_BOUNDS[1][0] || p.lng < SYRIA_BOUNDS[0][1] || p.lng > SYRIA_BOUNDS[1][1]) return false;
+  let inside = false;
+  for (let i=0,j=SYRIA_POLYGON.length-1;i<SYRIA_POLYGON.length;j=i++) {
+    const [yi,xi]=SYRIA_POLYGON[i], [yj,xj]=SYRIA_POLYGON[j];
+    const cross=((xi>p.lng)!==(xj>p.lng)) && (p.lat < (yj-yi)*(p.lng-xi)/(xj-xi)+yi);
+    if (cross) inside=!inside;
+  }
+  return inside;
+}
 const pinIcon = c => L.divIcon({ className: '', html: `<div class="pin" style="background:${c}"></div>`, iconSize: [20, 20], iconAnchor: [10, 10] });
 
 function leafletAdapter(el) {
-  const map = L.map(el, { zoomControl: false }).setView([START.lat, START.lng], 13);
+  const map = L.map(el, { zoomControl: false, maxBounds: SYRIA_BOUNDS, maxBoundsViscosity: 1.0, minZoom: 6, maxZoom: 19 }).setView([START.lat, START.lng], 13);
+  map.setMaxBounds(SYRIA_BOUNDS);
+  let lastSyriaCenter = { ...START };
+  map.on('moveend', () => { const c=map.getCenter(), point={lat:c.lat,lng:c.lng}; if (inSyria(point)) lastSyriaCenter=point; else map.panTo(lastSyriaCenter,{animate:false}); });
   L.control.zoom({ position: 'bottomleft' }).addTo(map);
   const TILES = [
     { url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', opt: { attribution: '© OpenStreetMap' } },
@@ -392,6 +424,7 @@ function leafletAdapter(el) {
     line: (pts, dashed) => L.polyline(pts, { color: '#D6452F', weight: dashed ? 4 : 5, opacity: .9, dashArray: dashed ? '8 8' : null }).addTo(layers),
     driver: (loc, t) => L.marker([loc.lat, loc.lng], { icon: L.divIcon({ className: '', html: driverSvg(t), iconSize: [44, 44], iconAnchor: [22, 22] }), zIndexOffset: 1000 }).addTo(layers),
     fit: pts => map.fitBounds(L.latLngBounds(pts), { padding: [50, 50], maxZoom: 16 }),
+    setBounds: () => map.setMaxBounds(SYRIA_BOUNDS),
     center: () => { const c = map.getCenter(); return { lat: c.lat, lng: c.lng }; },
     setCenter: (lat, lng, z) => map.setView([lat, lng], z || map.getZoom()),
     onMove: fn => { map.on('movestart', () => fn('start')); map.on('moveend', () => fn('end')); },
@@ -411,7 +444,7 @@ function googleAdapter(el) {
   ];
   const map = new gm.Map(el, {
     center: START, zoom: 13, disableDefaultUI: true, zoomControl: true, gestureHandling: 'greedy',
-    clickableIcons: false, styles: dark ? darkStyle : null
+    clickableIcons: false, styles: dark ? darkStyle : null, restriction: { latLngBounds: { north: 37.5, south: 32.0, west: 35.4, east: 42.6 }, strictBounds: true }
   });
   let items = [];
   const add = x => { items.push(x); return x; };
@@ -501,7 +534,7 @@ function onMapMove(phase) {
 }
 async function updateCenterName() {
   if (!M || !selecting()) return;
-  S.centerName = await placeName(M.center());
+  const center=M.center(); if (!inSyria(center)) { S.centerName='داخل سوريا فقط'; return; } S.centerName = await placeName(center);
   const el = $('#cname'); if (el) el.textContent = S.centerName;
 }
 
@@ -512,7 +545,9 @@ async function placeName(p) {
   let name = 'نقطة على الخريطة';
   try {
     const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&accept-language=ar&lat=${p.lat}&lon=${p.lng}`);
-    const a = (await r.json()).address || {};
+    const data = await r.json();
+    if (data.address?.country_code !== 'sy' || !inSyria(p)) return 'موقع خارج نطاق الخدمة في سوريا';
+    const a = data.address || {};
     name = [a.road || a.pedestrian || a.neighbourhood, a.suburb || a.city_district || a.city || a.town].filter(Boolean).join('، ') || name;
   } catch (e) {}
   geoCache.set(k, name);
@@ -526,9 +561,9 @@ function onSearchInput(v) {
   searchTimer = setTimeout(async () => {
     try {
       const c = M ? M.center() : START;
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ar&viewbox=${c.lng - .6},${c.lat + .6},${c.lng + .6},${c.lat - .6}&q=${encodeURIComponent(v)}`);
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ar&countrycodes=sy&viewbox=${c.lng - .6},${c.lat + .6},${c.lng + .6},${c.lat - .6}&bounded=1&q=${encodeURIComponent(v)}`);
       const j = await r.json();
-      S.results = j.map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
+      S.results = j.filter(x => x.address?.country_code === 'sy' && inSyria({lat:+x.lat,lng:+x.lon})).map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
       if (!S.results.length) toast('ما لقينا هالمكان. جرّب اسم تاني.', true);
     } catch (e) { toast('البحث ما اشتغل. تأكد من الإنترنت.', true); }
     render();
@@ -537,22 +572,28 @@ function onSearchInput(v) {
 
 async function computeRoute() {
   const a = S.pickup, b = S.dest;
-  let km = haversine(a, b) * 1.3, coords = [[a.lat, a.lng], [b.lat, b.lng]];
+  if (!inSyria(a) || !inSyria(b)) { toast('يلا تاكسي يعمل ضمن سوريا فقط. اختر نقطتين داخل سوريا.', true); return; }
+  let km = haversine(a, b) * 1.3, coords = [[a.lat, a.lng], [b.lat, b.lng]], durationMin = null, routeSteps = [], routeOptions = [];
   try {
-    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`);
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson&alternatives=2&steps=true`);
     const j = await r.json();
-    if (j.routes?.[0]) {
-      km = j.routes[0].distance / 1000;
-      coords = j.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-    }
-  } catch (e) { /* تقدير الخط المستقيم */ }
+    if (j.code === 'Ok' && j.routes?.[0]) {
+      routeOptions = j.routes.map((route, index) => ({
+        km: route.distance / 1000, durationMin: Math.round(route.duration / 60),
+        coords: route.geometry.coordinates.map(c => [c[1], c[0]]),
+        steps: (route.legs || []).flatMap(l => l.steps || []).map(st => ({ name: st.name || 'طريق فرعي', distance: st.distance, maneuver: st.maneuver?.type || '' })).slice(0, 18),
+        label: index === 0 ? 'المسار الموصى به' : `مسار بديل ${index}`
+      }));
+      const best = routeOptions[0]; km=best.km; durationMin=best.durationMin; coords=best.coords; routeSteps=best.steps;
+    } else throw new Error('NoRoute');
+  } catch (e) { toast('تعذّر حساب مسار الشوارع حالياً. المسافة المعروضة تقريبية وليست مساراً مؤكداً.', true); }
   if (S.dest !== b) return;
-  S.km = km; S.route = coords;
+  S.km = km; S.route = coords; S.routeDurationMin = durationMin; S.routeSteps = routeSteps; S.routeOptions = routeOptions; S.selectedRoute = 0;
   paint(true); render();
 }
 
 function clearSelection() {
-  S.pickup = S.dest = S.km = S.route = null; S.pickupName = S.destName = S.centerName = '';
+  S.pickup = S.dest = S.km = S.route = null; S.routeDurationMin = null; S.routeSteps = []; S.routeOptions = []; S.selectedRoute = 0; S.pickupName = S.destName = S.centerName = '';
   paintKey = ''; paint();
 }
 
@@ -576,16 +617,40 @@ function syncTracking() {
   const o = S.myOrder;
   const want = S.profile?.role === 'driver' && o && ['accepted', 'ontrip'].includes(o.status) && o.driverId === S.user?.uid;
   if (want) {
+    if (o.status === 'ontrip') restoreOdometer(o);
     if (watchId == null && navigator.geolocation) {
       watchId = navigator.geolocation.watchPosition(pos => {
-        const now = Date.now();
-        if (now - lastSent < 4000 || !S.myOrder) return;
+        const now = Date.now(), loc = { lat:pos.coords.latitude, lng:pos.coords.longitude, t:now, accuracy:pos.coords.accuracy || null };
+        if (!inSyria(loc)) { toast('تم تجاهل موقع خارج سوريا.', true); return; }
+        if (pos.coords.accuracy > 60) return;
+        if (o.status === 'ontrip' && tripOdo.id === o.id) {
+          if (tripOdo.last) {
+            const gap = haversine(tripOdo.last, loc);
+            const elapsed = Math.max(1, (now - (tripOdo.last.t || now))/1000);
+            // تجاهل قفزات GPS غير المنطقية والاهتزازات الصغيرة.
+            if (gap >= 0.008 && gap <= Math.min(0.45, elapsed * 0.055)) tripOdo.total += gap;
+          }
+          tripOdo.last = loc;
+          tripOdo.track.push({lat:loc.lat,lng:loc.lng,t:now});
+          if (tripOdo.track.length > 180) tripOdo.track = tripOdo.track.slice(-180);
+        }
+        if (now - lastSent < 5000 || !S.myOrder) return;
         lastSent = now;
-        updateDoc(orderRef(S.myOrder.id), { driverLoc: { lat: pos.coords.latitude, lng: pos.coords.longitude, t: now } }).catch(() => {});
-      }, () => toast('فعّل الموقع ليشوفك الزبون على الخريطة.', true), { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 });
+        const update = { driverLoc: loc };
+        if (o.status === 'ontrip' && tripOdo.id === o.id) {
+          update.tripDistanceKm = Number(tripOdo.total.toFixed(3));
+          update.lastTripPoint = loc;
+          update.tripTrack = tripOdo.track.slice(-180);
+          S.myOrder.tripDistanceKm = update.tripDistanceKm;
+          S.myOrder.lastTripPoint = loc;
+        }
+        updateDoc(orderRef(o.id), update).catch(() => {});
+        if (o.status === 'ontrip') render();
+      }, () => toast('فعّل الموقع بدقة عالية ليعمل عداد المسافة وتتبع الرحلة.', true), { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 });
     }
   } else if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
 }
+
 function etaText(o) {
   if (!o.driverLoc) return '';
   const km = haversine(o.driverLoc, o.status === 'accepted' ? o.pickup : o.dest) * 1.3;
@@ -611,6 +676,7 @@ function startListeners() {
     S.orders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     S.myOrder = latest(S.orders);
     const o = S.myOrder;
+    if (o?.status === 'ontrip' && S.profile.role === 'driver') restoreOdometer(o);
     if (o && S.profile.role === 'customer' && lastStatus[o.id] && lastStatus[o.id] !== o.status && statusMsg[o.status]) toast(statusMsg[o.status]);
     S.orders.forEach(x => lastStatus[x.id] = x.status);
     syncTracking(); syncMap(); render();
@@ -685,6 +751,7 @@ const actions = {
   confirm: () => {
     if (!M) return;
     const c = M.center();
+    if (!inSyria(c)) { toast('اختيار المواقع متاح داخل سوريا فقط.', true); return; }
     if (!S.pickup) {
       S.pickup = c; S.pickupName = S.centerName || '';
       placeName(c).then(n => { S.pickupName = n; render(); });
@@ -696,8 +763,10 @@ const actions = {
     }
     S.centerName = ''; paint(); render(); updateCenterName();
   },
+  routeChoice: i => { const r=S.routeOptions[i]; if(!r) return; S.selectedRoute=i; S.km=r.km; S.route=r.coords; S.routeDurationMin=r.durationMin; S.routeSteps=r.steps; paint(true); render(); },
   res: i => {
     const r = S.results[i]; if (!r || !M) return;
+    if (!inSyria(r)) { toast('الموقع خارج سوريا.', true); return; }
     S.results = []; S.q = ''; M.setCenter(r.lat, r.lng, 17); render();
   },
   order: () => act(async () => {
@@ -706,7 +775,7 @@ const actions = {
     await addDoc(collection(db, 'orders'), {
       customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
       pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, route,
-      km: S.km, vehicleType: S.vehicle, fareNew: fareNew(S.km, S.vehicle),
+      km: S.km, routeDurationMin: S.routeDurationMin || null, routeSteps: S.routeSteps || [], routeChoice: S.selectedRoute || 0, vehicleType: S.vehicle, fareNew: fareNew(S.km, S.vehicle),
       status: 'searching', createdAt: serverTimestamp()
     });
   }),
@@ -726,15 +795,23 @@ const actions = {
     });
   }),
   reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
-  start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
-  end: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'done' })),
+  start: () => act(async () => {
+    const o=S.myOrder; if (!o || o.status!=='accepted') return;
+    const startPoint=o.driverLoc || o.pickup;
+    tripOdo={id:o.id,total:0,last:startPoint?{...startPoint,t:Date.now()}:null,track:startPoint?[{lat:startPoint.lat,lng:startPoint.lng,t:Date.now()}]:[],lastWrite:0};
+    await updateDoc(orderRef(o.id), { status:'ontrip', tripDistanceKm:0, tripStartedAt:serverTimestamp(), lastTripPoint:startPoint || null, tripTrack:tripOdo.track });
+  }),
+  end: () => act(async () => {
+    const o=S.myOrder, actual=Number((tripOdo.id===o?.id?tripOdo.total:(o?.tripDistanceKm||0)).toFixed(3));
+    await updateDoc(orderRef(o.id), { status:'done', tripDistanceKm:actual, fareActualNew:fareNew(actual || o.km, o.vehicleType), tripEndedAt:serverTimestamp() });
+  }),
   rate: n => act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })),
   dismiss: () => { S.dismissed = S.myOrder.id; syncMap(); render(); },
   reset: () => { clearSelection(); render(); },
   locate: () => {
     if (!navigator.geolocation) { toast('المتصفح ما بيدعم تحديد الموقع', true); return; }
     navigator.geolocation.getCurrentPosition(pos => {
-      if (M) M.setCenter(pos.coords.latitude, pos.coords.longitude, 16);
+      if (M) { const here={lat:pos.coords.latitude,lng:pos.coords.longitude}; if (!inSyria(here)) { toast('موقعك الحالي خارج نطاق خدمة يلا تاكسي في سوريا.', true); return; } M.setCenter(here.lat, here.lng, 16); }
     }, () => toast('ما قدرنا نحدد موقعك. فعّل الموقع من إعدادات المتصفح.', true), { enableHighAccuracy: true, timeout: 10000 });
   },
   avail: () => {
@@ -752,7 +829,7 @@ function fareBox(km, type) {
   const v = VEHICLES[type] || VEHICLES.car, f = fareNew(km, type || 'car');
   return `<div class="fare">
     <div><span>نوع المشوار</span><span>${v.label}</span></div>
-    <div><span>المسافة</span><span>${km.toFixed(1)} كم</span></div>
+    <div><span>المسافة على الطرق</span><span>${km.toFixed(1)} كم</span></div>${S.routeDurationMin ? `<div><span>المدة التقريبية</span><span>${S.routeDurationMin} دقيقة</span></div>` : ''}
     <div><span>سعر الكيلومتر</span><span>${money(v.perKm)}</span></div>
     <div class="total"><span>الأجرة التقريبية</span><span data-fare="${f}">${money(f)}</span></div>
   </div>`;
@@ -836,7 +913,8 @@ function customerView() {
   const o = visibleOrder();
   if (o && o.status === 'done')
     return `${stepper('done')}<h2>وصلت بالسلامة</h2>
-      <div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareNew)}</b></div>
+      <div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareActualNew ?? o.fareNew)}</b></div>
+      ${odometerBox(o)}
       ${o.driverFirstName ? driverCard(o) : ''}
       <div><h3 style="text-align:center;margin-bottom:6px">${o.rating ? 'شكراً على تقييمك' : 'كيف كانت الرحلة؟'}</h3>${stars(o)}</div>
       ${tripCard(o.pickupName, o.destName)}
@@ -847,7 +925,7 @@ function customerView() {
     return `${stepper(o.status)}${o.status === 'searching' ? radar(o.vehicleType) : ''}
       <div class="status ${o.status === 'searching' ? '' : 'ok'}">${msg}${eta ? `<br><span class="eta">${eta}</span>` : ''}</div>
       ${o.driverFirstName ? driverCard(o) : ''}
-      ${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
+      ${tripCard(o.pickupName, o.destName)}${o.status === 'ontrip' ? odometerBox(o) : fareBox(o.km, o.vehicleType)}${errBox()}
       ${o.status === 'searching' ? (S.confirmCancel
         ? `<div class="row"><button class="btn danger" data-act="cancelyes" ${S.busy ? 'disabled' : ''}>نعم، ألغي</button><button class="btn ghost" data-act="cancelno">رجوع</button></div>`
         : `<button class="btn ghost" data-act="cancel">إلغاء الطلب</button>`) : ''}`;
@@ -859,7 +937,7 @@ function customerView() {
     return `<h2>اختار نوع المشوار</h2>
       ${tripCard(S.pickupName || 'عم نحدد العنوان...', S.destName || 'عم نحدد العنوان...')}
       ${cards}
-      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : fareBox(S.km, S.vehicle)}${errBox()}
+      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : fareBox(S.km, S.vehicle)}${S.routeOptions.length > 1 ? `<div class="hist"><div><b>اختار الطريق الأنسب</b><small>المسارات المتاحة</small></div>${S.routeOptions.map((r,i)=>`<div><span><button type="button" data-route="${i}" style="border:0;background:none;color:var(--ink);font:inherit;font-weight:700;padding:0;text-align:start">${i===S.selectedRoute?'✓ ':''}${esc(r.label)} · ${r.km.toFixed(1)} كم</button></span><small>${r.durationMin} دقيقة</small></div>`).join('')}</div>` : ''}${S.routeSteps.length ? `<div class="hist"><div><b>مسار الشوارع المقترح</b><small>تعليمات الطريق</small></div>${S.routeSteps.slice(0,8).map((st,i)=>`<div><span>${i+1}. ${esc(st.name)}</span><small>${(st.distance/1000).toFixed(1)} كم</small></div>`).join('')}</div>` : ''}${errBox()}
       <div class="row">
         <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : 'اطلب ' + VEHICLES[S.vehicle].label}</button>
         <button class="btn ghost" data-act="reset">إعادة التحديد</button>
@@ -895,18 +973,18 @@ function driverView() {
   const mine = o && o.driverId === S.user.uid;
 
   if (mine && o.status === 'done')
-    return `${stepper('done')}<div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareNew)}</b></div>${tripCard(o.pickupName, o.destName)}
+    return `${stepper('done')}<div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareActualNew ?? o.fareNew)}</b></div>${odometerBox(o)}${tripCard(o.pickupName, o.destName)}
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
+      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${o.status === 'ontrip' ? odometerBox(o) : fareBox(o.km, o.vehicleType)}${errBox()}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
-    return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
-      ${tripCard(o.pickupName, o.destName)}${errBox()}
+    return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. عداد المسافة يتحدث مع موقع GPS.</div>
+      ${odometerBox(o)}${tripCard(o.pickupName, o.destName)}${errBox()}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
-    return `<h2>طلب جديد من ${esc(o.customerName)}</h2>${tripCard(o.pickupName, o.destName)}${fareBox(o.km, o.vehicleType)}${errBox()}
+    return `<h2>طلب جديد من ${esc(o.customerName)}</h2>${tripCard(o.pickupName, o.destName)}${o.status === 'ontrip' ? odometerBox(o) : fareBox(o.km, o.vehicleType)}${errBox()}
       <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
       <button class="btn ghost" data-act="reject">رفض</button></div>`;
   return `<h2>أهلين ${esc(S.profile.name.trim().split(/\s+/)[0])}</h2>${statsBox}${toggle}${errBox()}
@@ -933,6 +1011,7 @@ function bindPanel(p) {
   p.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
   p.querySelectorAll('[data-veh]').forEach(b => b.onclick = () => { S.vehicle = b.dataset.veh; render(); });
   p.querySelectorAll('[data-res]').forEach(b => b.onclick = () => actions.res(Number(b.dataset.res)));
+  p.querySelectorAll('[data-route]').forEach(b => b.onclick = () => actions.routeChoice(Number(b.dataset.route)));
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
   const q = p.querySelector('#q'); if (q) q.oninput = () => onSearchInput(q.value);
 }
