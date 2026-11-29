@@ -177,6 +177,11 @@
   .wallet small{color:#CFE0DD;font-size:12.5px}
   .wallet b{font-size:26px;color:var(--taxi)}
   .wallet span{font-size:12px;color:#CFE0DD;position:relative;z-index:1}
+  .wallet.low{background:linear-gradient(135deg,#7A2B20,#B3261E)}
+  .topup{border:1px solid var(--line);border-radius:16px;padding:14px;display:grid;gap:10px}
+  .topup ol{padding-inline-start:20px;display:grid;gap:4px}
+  .topreq{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+  .topreq small{display:block;color:var(--muted);font-size:12.5px}
   .ranges{display:grid;grid-template-columns:repeat(3,1fr);background:var(--soft);border-radius:12px;padding:3px}
   .ranges button{border:0;background:none;padding:8px;border-radius:9px;cursor:pointer;font-size:13px;color:var(--muted);font-weight:600}
   .ranges button[aria-pressed="true"]{background:var(--panel);color:var(--ink);box-shadow:0 1px 4px rgba(0,0,0,.12)}
@@ -391,9 +396,9 @@ const S = {
   q: '', results: [], shownFare: undefined,
   orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
   available: false, busy: false, confirmCancel: false, audio: null,
-  config: { commissionPct: 10, offerText: '' }, payments: [], promo: null, offerHidden: false,
+  config: { commissionPct: 5, offerText: '', topupNumber: '' }, payments: [], topups: [], payLoaded: false, ordLoaded: false, promo: null, offerHidden: false,
   driverPage: 'home', walletRange: 'today',
-  adm: { users: [], orders: [], payments: [], promos: [] }, adminTab: 'home', payFor: null, promoType: 'percent', form: {}
+  adm: { users: [], orders: [], payments: [], promos: [], topups: [] }, adminTab: 'home', payFor: null, promoType: 'percent', form: {}
 };
 let unsubs = [], openUnsub = null, prevOpen = new Set(), lastStatus = {}, paintKey = '';
 let M = null, watchId = null, lastSent = 0;
@@ -408,7 +413,13 @@ const initial = n => esc((n || '?').trim().charAt(0));
 const firstName = n => (n || '').trim().split(/\s+/)[0];
 const fmtDate = o => new Date(ms(o)).toLocaleString('ar', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const sum = (list, f) => list.reduce((s, x) => s + (f(x) || 0), 0);
-const commOf = x => Math.round((x.fareNew || 0) * (x.commissionPct ?? S.config.commissionPct ?? 10) / 100);
+const num = v => Number(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[,٬،\s]/g, '')) || 0;
+const commOf = x => Math.round((x.fareNew || 0) * (x.commissionPct ?? S.config.commissionPct ?? 5) / 100);
+
+/* الرصيد المسبق = كل الشحنات - عمولات الرحلات المكتملة */
+const balanceNew = () => sum(S.payments, p => p.amountNew) - sum(S.orders.filter(x => x.status === 'done'), commOf);
+const hasCredit = () => S.payLoaded && S.ordLoaded && balanceNew() > 0;
+const canWork = () => openAllowed() && hasCredit();
 
 function haversine(a, b) {
   const R = 6371, r = x => x * Math.PI / 180;
@@ -739,16 +750,27 @@ function onErr(e) { console.error(e); S.err = 'صار خطأ بالاتصال. �
 function stopListeners() {
   unsubs.forEach(u => u()); unsubs = [];
   if (openUnsub) { openUnsub(); openUnsub = null; }
-  S.orders = []; S.myOrder = null; S.open = []; S.payments = []; paintKey = ''; prevOpen = new Set(); lastStatus = {};
-  S.adm = { users: [], orders: [], payments: [], promos: [] };
+  S.orders = []; S.myOrder = null; S.open = []; S.payments = []; S.topups = []; S.payLoaded = S.ordLoaded = false; lastTop = {}; paintKey = ''; prevOpen = new Set(); lastStatus = {};
+  S.adm = { users: [], orders: [], payments: [], promos: [], topups: [] };
   if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
 }
 
+let lastTop = {};
 const statusMsg = { accepted: 'السائق قبل طلبك وهو بالطريق إلك', ontrip: 'بدأت الرحلة. سلامتك!', done: 'وصلت بالسلامة' };
 const openAllowed = () => S.profile?.role === 'driver' && S.profile.approved === true && !S.profile.disabled;
 
+function enforceCredit() {
+  if (S.profile?.role !== 'driver') return;
+  if (S.payLoaded && S.ordLoaded && S.available && !hasCredit()) {
+    S.available = false;
+    toast('خلص رصيدك. اشحن رصيدك لتكمل استقبال الطلبات.', true);
+    notify('رصيدك خلص', 'اشحن رصيدك عبر سيرياتيل كاش لتستقبل طلبات.', 'credit');
+  }
+  syncOpenListener();
+}
+
 function syncOpenListener() {
-  if (openAllowed() && !openUnsub) {
+  if (canWork() && !openUnsub) {
     openUnsub = onSnapshot(query(collection(db, 'orders'), where('status', '==', 'searching'), where('vehicleType', '==', S.profile.vehicle)), snap => {
       S.open = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(a) - ms(b));
       const fresh = S.open.filter(o => !prevOpen.has(o.id) && !S.skipped.has(o.id));
@@ -758,13 +780,13 @@ function syncOpenListener() {
       prevOpen = new Set(S.open.map(o => o.id));
       syncMap(); render();
     }, onErr);
-  } else if (!openAllowed() && openUnsub) { openUnsub(); openUnsub = null; S.open = []; }
+  } else if (!canWork() && openUnsub) { openUnsub(); openUnsub = null; S.open = []; }
 }
 
 function startListeners() {
   stopListeners();
   unsubs.push(onSnapshot(doc(db, 'config', 'app'), snap => {
-    S.config = { commissionPct: 10, offerText: '', ...(snap.data() || {}) };
+    S.config = { commissionPct: 5, offerText: '', topupNumber: '', ...(snap.data() || {}) };
     render();
   }, () => {}));
   const role = S.profile.role;
@@ -778,11 +800,21 @@ function startListeners() {
       toast(statusMsg[o.status]); notify('يلا تاكسي', statusMsg[o.status], 'status');
     }
     S.orders.forEach(x => lastStatus[x.id] = x.status);
+    if (role === 'driver') { S.ordLoaded = true; enforceCredit(); }
     syncTracking(); syncMap(); render();
   }, onErr));
   if (role === 'driver') {
     unsubs.push(onSnapshot(query(collection(db, 'payments'), where('driverId', '==', S.user.uid)), snap => {
       S.payments = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(b) - ms(a));
+      S.payLoaded = true; enforceCredit(); render();
+    }, onErr));
+    unsubs.push(onSnapshot(query(collection(db, 'topups'), where('driverId', '==', S.user.uid)), snap => {
+      S.topups = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(b) - ms(a));
+      S.topups.forEach(t => {
+        if (lastTop[t.id] === 'pending' && t.status === 'approved') { toast('تم شحن رصيدك'); notify('تم شحن رصيدك', 'صار فيك تستقبل الطلبات.', 'topup'); }
+        if (lastTop[t.id] === 'pending' && t.status === 'rejected') toast('انرفض طلب الشحن. تواصل مع الإدارة.', true);
+        lastTop[t.id] = t.status;
+      });
       render();
     }, onErr));
     unsubs.push(onSnapshot(doc(db, 'users', S.user.uid), snap => {
@@ -798,7 +830,7 @@ function startListeners() {
 }
 
 function startAdminListeners() {
-  const key = { users: 'users', orders: 'orders', payments: 'payments', promos: 'promos' };
+  const key = { users: 'users', orders: 'orders', payments: 'payments', promos: 'promos', topups: 'topups' };
   Object.keys(key).forEach(k => {
     unsubs.push(onSnapshot(collection(db, k), snap => {
       S.adm[k] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -916,16 +948,25 @@ const actions = {
   cancelno: () => { S.confirmCancel = false; render(); },
   cancelyes: () => { S.confirmCancel = false; act(() => updateDoc(orderRef(S.myOrder.id), { status: 'cancelled' })); },
   accept: () => act(async () => {
+    if (!hasCredit()) throw new Error('msg:رصيدك ما بيكفي. اشحن رصيدك أولاً.');
     const id = visibleOrder().id;
     await runTransaction(db, async tx => {
       const snap = await tx.get(orderRef(id));
       if (!snap.exists() || snap.data().status !== 'searching') throw new Error('taken');
       tx.update(orderRef(id), {
         status: 'accepted', driverId: S.user.uid,
-        driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? 10,
+        driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? 5,
         driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || ''
       });
     });
+  }),
+  topup: () => act(async () => {
+    const amt = Math.round(num(S.form.tpamt) / (S.currency === 'old' ? 100 : 1));
+    const ref = (S.form.tpref || '').trim();
+    if (!(amt > 0)) throw new Error('msg:اكتب مبلغ صحيح.');
+    if (ref.length < 4) throw new Error('msg:اكتب رقم عملية التحويل.');
+    await addDoc(collection(db, 'topups'), { driverId: S.user.uid, driverName: S.profile.name, amountNew: amt, ref, status: 'pending', createdAt: serverTimestamp() });
+    S.form.tpamt = S.form.tpref = ''; toast('انرسل طلب الشحن. الإدارة رح تتأكد منه.');
   }),
   reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
   start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
@@ -944,6 +985,7 @@ const actions = {
   },
   avail: () => {
     if (!openAllowed()) { toast('حسابك لسا ما انعتمد من الإدارة.', true); return; }
+    if (!S.available && !hasCredit()) { toast('رصيدك صفر. اشحن رصيدك أولاً لتستقبل الطلبات.', true); S.driverPage = 'wallet'; render(); return; }
     S.available = !S.available;
     if (S.available && !S.audio) { try { S.audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
     prevOpen = new Set(S.open.map(o => o.id));
@@ -1095,18 +1137,35 @@ function customerView() {
       `<div><span>${esc(h.destName || 'رحلة')}<br><small>${new Date(ms(h)).toLocaleDateString('ar', { day: 'numeric', month: 'short' })}</small></span><b>${money(h.fareNew)}</b></div>`).join('')}</div>` : ''}`;
 }
 
+function balanceCard() {
+  if (!(S.payLoaded && S.ordLoaded)) return '';
+  const bal = balanceNew(), ok = bal > 0;
+  return `<div class="wallet ${ok ? '' : 'low'}"><small>رصيدك المسبق</small><b>${money(bal)}</b>
+    <span>${ok ? `عمولة ${S.config.commissionPct ?? 5}% بتنخصم من رصيدك بعد كل رحلة.` : 'رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.'}</span></div>`;
+}
+
+function topupCard() {
+  const tn = { pending: 'قيد التأكيد', approved: 'تم الشحن', rejected: 'مرفوض' };
+  return `<div class="topup"><h3>شحن الرصيد عبر سيرياتيل كاش</h3>
+    <ol class="hint"><li>حوّل المبلغ على رقم سيرياتيل كاش: <b dir="ltr">${esc(S.config.topupNumber || 'الإدارة لسا ما حددت الرقم')}</b></li>
+      <li>اكتب المبلغ ورقم عملية التحويل هون.</li><li>الإدارة بتتأكد وبيتشحن رصيدك.</li></ol>
+    <label>المبلغ (${S.currency === 'new' ? 'ليرة جديدة' : 'ليرة قديمة'}) <input id="tpamt" data-f="tpamt" inputmode="numeric" value="${esc(S.form.tpamt || '')}"></label>
+    <label>رقم عملية التحويل <input id="tpref" data-f="tpref" inputmode="numeric" dir="ltr" value="${esc(S.form.tpref || '')}"></label>
+    <button class="btn" data-act="topup" ${S.busy ? 'disabled' : ''}>إرسال طلب الشحن</button>
+    ${S.topups.length ? `<h3>طلباتك</h3><div class="hist">${S.topups.slice(0, 6).map(t =>
+      `<div><span>${fmtDate(t)}<br><small>${tn[t.status] || ''}</small></span><b>${money(t.amountNew)}</b></div>`).join('')}</div>` : ''}</div>`;
+}
+
 function walletView() {
-  const pct = S.config.commissionPct ?? 10;
+  const pct = S.config.commissionPct ?? 5;
   const done = S.orders.filter(x => x.status === 'done');
-  const owed = sum(done, commOf) - sum(S.payments, p => p.amountNew);
   const sod = new Date(); sod.setHours(0, 0, 0, 0);
   const start = S.walletRange === 'today' ? sod.getTime() : S.walletRange === 'week' ? Date.now() - 7 * 864e5 : 0;
   const list = done.filter(x => ms(x) >= start).sort((a, b) => ms(b) - ms(a));
   const gross = sum(list, x => x.fareNew), com = sum(list, commOf);
   const rng = [['today', 'اليوم'], ['week', '7 أيام'], ['all', 'الكل']];
   return `<h2>المحفظة</h2>
-    <div class="wallet"><small>المستحق للمنصة</small><b>${money(Math.max(0, owed))}</b>
-      <span>عمولة ${pct}% من كل رحلة. بتسلّمها للإدارة وبتنسجّل هون.</span></div>
+    ${balanceCard()}${topupCard()}
     <div class="ranges" role="group" aria-label="الفترة">${rng.map(([k, l]) => `<button data-range="${k}" aria-pressed="${S.walletRange === k}">${l}</button>`).join('')}</div>
     <div class="stats">
       <div class="stat"><small>رحلات</small><b>${list.length}</b></div>
@@ -1116,7 +1175,7 @@ function walletView() {
     ${list.length ? `<div class="hist">${list.slice(0, 30).map(x =>
       `<div><span>${esc(x.destName || 'رحلة')}<br><small>${fmtDate(x)}</small></span><span style="text-align:end"><b>${money(x.fareNew)}</b><br><small>صافي ${money(x.fareNew - commOf(x))}</small></span></div>`).join('')}</div>`
       : '<p class="hint">ما في رحلات بهالفترة.</p>'}
-    ${S.payments.length ? `<h3>دفعات سلّمتها للمنصة</h3><div class="hist">${S.payments.slice(0, 10).map(p =>
+    ${S.payments.length ? `<h3>شحنات رصيدك</h3><div class="hist">${S.payments.slice(0, 10).map(p =>
       `<div><span>${fmtDate(p)}</span><b>${money(p.amountNew)}</b></div>`).join('')}</div>` : ''}
     <button class="btn ghost" data-act="home">رجوع</button>`;
 }
@@ -1152,10 +1211,14 @@ function driverView() {
 
   const block = p.disabled ? '<div class="status err">حسابك موقوف حالياً. تواصل مع الإدارة.</div>'
     : p.approved !== true ? '<div class="status">حسابك قيد المراجعة. الإدارة بتراجع بياناتك وبيوصلك إشعار لما ينعتمد.</div>' : '';
-  const toggle = openAllowed()
-    ? `<button class="btn ${S.available ? 'ghost' : ''}" data-act="avail">${svg('power')}${S.available ? 'أنا متاح (اضغط للإيقاف)' : 'ابدأ استقبال الطلبات'}</button>` : '';
-  return `<h2>أهلين ${esc(firstName(p.name))}</h2>${statsBox}${block}${toggle}${errBox()}
-    ${openAllowed() ? (S.available ? '<div class="status">ما في طلبات حالياً. منبلغك أول ما يجي طلب.</div>'
+  const known = S.payLoaded && S.ordLoaded;
+  const noCredit = openAllowed() && known && !hasCredit() && !S.available;
+  const toggle = openAllowed() && known
+    ? (noCredit
+      ? `<div class="status err">رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.</div><button class="btn" data-act="wallet">شحن الرصيد عبر سيرياتيل كاش</button>`
+      : `<button class="btn ${S.available ? 'ghost' : ''}" data-act="avail">${svg('power')}${S.available ? 'أنا متاح (اضغط للإيقاف)' : 'ابدأ استقبال الطلبات'}</button>`) : '';
+  return `<h2>أهلين ${esc(firstName(p.name))}</h2>${statsBox}${openAllowed() ? balanceCard() : ''}${block}${toggle}${errBox()}
+    ${canWork() ? (S.available ? '<div class="status">ما في طلبات حالياً. منبلغك أول ما يجي طلب.</div>'
       : '<p class="hint">فعّل الاستقبال لتوصلك طلبات الزبائن.</p>') : ''}
     <button class="btn ghost" data-act="wallet">${svg('wallet')}المحفظة وسجل الأرباح</button>`;
 }
@@ -1165,7 +1228,7 @@ function driverStats(u) {
   const mine = S.adm.orders.filter(o => o.driverId === u.id && o.status === 'done');
   const paid = sum(S.adm.payments.filter(p => p.driverId === u.id), p => p.amountNew);
   const rs = mine.filter(o => o.rating);
-  return { trips: mine.length, earn: sum(mine, o => o.fareNew), owed: sum(mine, commOf) - paid,
+  return { trips: mine.length, earn: sum(mine, o => o.fareNew), owed: sum(mine, commOf) - paid, bal: paid - sum(mine, commOf),
            rating: rs.length ? (sum(rs, o => o.rating) / rs.length).toFixed(1) : '—' };
 }
 const kpi = (l, v, i = 0) => `<div class="kpi" style="animation-delay:${i * .05}s"><small>${l}</small><b>${v}</b></div>`;
@@ -1198,10 +1261,19 @@ function admHome() {
       <div class="bars">${days.map(d => `<div class="bar"><b style="font-size:12px">${d.n}</b><i style="height:${Math.round(d.n / mx * 100)}%"></i><small>${d.label}</small></div>`).join('')}</div></div>`;
 }
 
+function admTopups() {
+  const pend = S.adm.topups.filter(t => t.status === 'pending').sort((a, b) => ms(a) - ms(b));
+  if (!pend.length) return '';
+  return `<div class="panelc" style="border:1.5px solid var(--taxi)"><h3>طلبات شحن بانتظار التأكيد (${pend.length})</h3>${pend.map(t =>
+    `<div class="topreq"><div><b>${esc(t.driverName)}</b><small>${money(t.amountNew)} · عملية <span dir="ltr">${esc(t.ref)}</span><br>${fmtDate(t)}</small></div>
+      <div class="row" style="flex:none"><button class="btn sm go" data-a="tpok" data-id="${t.id}">تأكيد</button><button class="btn sm danger" data-a="tpno" data-id="${t.id}">رفض</button></div></div>`).join('')}
+    <p class="hint">تأكد من وصول المبلغ على رقم سيرياتيل كاش قبل التأكيد.</p></div>`;
+}
+
 function admDrivers() {
   const drivers = S.adm.users.filter(u => u.role === 'driver').sort((a, b) => (a.approved ? 1 : 0) - (b.approved ? 1 : 0));
   if (!drivers.length) return '<div class="panelc"><p class="hint">ما في سائقين مسجّلين لسا.</p></div>';
-  return drivers.map(u => {
+  return admTopups() + drivers.map(u => {
     const st = driverStats(u);
     const tag = u.disabled ? '<span class="tag bad">موقوف</span>' : u.approved ? '<span class="tag ok">معتمد</span>' : '<span class="tag warn">بانتظار الموافقة</span>';
     const motor = u.vehicle === 'motor';
@@ -1214,12 +1286,12 @@ function admDrivers() {
       <div class="stats">
         <div class="stat"><small>رحلات</small><b>${st.trips}</b></div>
         <div class="stat"><small>إيراداته</small><b>${money(st.earn)}</b></div>
-        <div class="stat"><small>المستحق للمنصة</small><b>${money(Math.max(0, st.owed))}</b></div></div>
+        <div class="stat"><small>رصيده</small><b>${money(st.bal)}</b></div></div>
       <div class="kv"><div><span>التقييم</span><b>${st.rating} ★</b></div></div>
       <div class="row">
         <button class="btn sm ${u.approved ? 'ghost' : 'go'}" data-a="approve" data-id="${u.id}">${u.approved ? 'إلغاء الاعتماد' : 'اعتماد'}</button>
         <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'إيقاف'}</button>
-        <button class="btn sm ghost" data-a="payopen" data-id="${u.id}">تسجيل دفعة</button>
+        <button class="btn sm ghost" data-a="payopen" data-id="${u.id}">شحن رصيد</button>
         <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a>
       </div>
       ${S.payFor === u.id ? `<div class="row"><input id="payamt" inputmode="numeric" placeholder="المبلغ بالليرة الجديدة" value="${esc(S.form.payamt || '')}">
@@ -1268,15 +1340,16 @@ function admSettings() {
   const f = S.form;
   return `<div class="panelc"><h3>إعدادات المنصة</h3>
       <label>نسبة عمولة المنصة % من كل رحلة <input id="commission" inputmode="decimal" value="${esc(f.commission ?? S.config.commissionPct)}"></label>
+      <label>رقم سيرياتيل كاش لاستلام الشحن <input id="topup" inputmode="tel" dir="ltr" value="${esc(f.topup ?? S.config.topupNumber ?? '')}"></label>
       <label>نص العرض (بيظهر للزبائن، اتركه فاضي لإخفائه) <textarea id="offer">${esc(f.offer ?? S.config.offerText)}</textarea></label>
       <button class="btn" data-a="savecfg">حفظ الإعدادات</button>
-      <p class="hint">تغيير العمولة بيأثر على الرحلات الجديدة بس. الرحلات القديمة بتحافظ على نسبتها وقت قبولها.</p></div>
+      <p class="hint">العمولة بتنخصم من رصيد السائق المسبق بعد كل رحلة. تغييرها بيأثر على الرحلات الجديدة بس.</p></div>
     <div class="panelc"><h3>حسابك</h3><div class="kv"><div><span>الإيميل</span><b dir="ltr">${esc(S.user.email)}</b></div></div></div>`;
 }
 
 function adminHtml() {
   const tabs = [['home', 'نظرة عامة'], ['drivers', 'السائقين'], ['orders', 'الطلبات'], ['promos', 'العروض'], ['settings', 'الإعدادات']];
-  const pending = S.adm.users.filter(u => u.role === 'driver' && !u.approved).length;
+  const pending = S.adm.users.filter(u => u.role === 'driver' && !u.approved).length + S.adm.topups.filter(t => t.status === 'pending').length;
   const body = { home: admHome, drivers: admDrivers, orders: admOrders, promos: admPromos, settings: admSettings }[S.adminTab]();
   return `<div class="admhead"><div class="brand">${logo(30)}لوحة الإدارة</div>
       <div class="row" style="flex:none;gap:8px;align-items:center">
@@ -1295,11 +1368,23 @@ const adminActions = {
   suspend: id => act(() => updateDoc(doc(db, 'users', id), { disabled: !S.adm.users.find(u => u.id === id)?.disabled })),
   payopen: id => { S.payFor = S.payFor === id ? null : id; render(); },
   paysave: id => act(async () => {
-    const amt = Math.round(Number(S.form.payamt));
+    const amt = Math.round(num(S.form.payamt));
     if (!(amt > 0)) throw new Error('msg:اكتب مبلغ صحيح.');
-    await addDoc(collection(db, 'payments'), { driverId: id, amountNew: amt, createdAt: serverTimestamp(), by: S.user.uid });
-    S.form.payamt = ''; S.payFor = null; toast('تم تسجيل الدفعة');
+    await addDoc(collection(db, 'payments'), { driverId: id, amountNew: amt, via: 'manual', createdAt: serverTimestamp(), by: S.user.uid });
+    S.form.payamt = ''; S.payFor = null; toast('تم شحن الرصيد');
   }),
+  tpok: id => act(async () => {
+    const t = S.adm.topups.find(x => x.id === id); if (!t || t.status !== 'pending') return;
+    const payRef = doc(collection(db, 'payments')), topRef = doc(db, 'topups', id);
+    await runTransaction(db, async tx => {
+      const cur = await tx.get(topRef);
+      if (!cur.exists() || cur.data().status !== 'pending') throw new Error('msg:الطلب انعالج من قبل.');
+      tx.set(payRef, { driverId: t.driverId, amountNew: t.amountNew, via: 'syriatel', ref: t.ref, topupId: id, createdAt: serverTimestamp(), by: S.user.uid });
+      tx.update(topRef, { status: 'approved', paymentId: payRef.id, decidedAt: serverTimestamp() });
+    });
+    toast('تم شحن رصيد ' + t.driverName);
+  }),
+  tpno: id => act(() => updateDoc(doc(db, 'topups', id), { status: 'rejected', decidedAt: serverTimestamp() })),
   ptype: id => { S.promoType = id; render(); },
   pcreate: () => act(async () => {
     const code = (S.form.pcode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -1317,8 +1402,8 @@ const adminActions = {
   savecfg: () => act(async () => {
     const pct = Number(S.form.commission ?? S.config.commissionPct);
     if (!(pct >= 0 && pct <= 100)) throw new Error('msg:النسبة لازم تكون بين 0 و 100.');
-    await setDoc(doc(db, 'config', 'app'), { commissionPct: pct, offerText: (S.form.offer ?? S.config.offerText ?? '').trim() }, { merge: true });
-    S.form.commission = undefined; S.form.offer = undefined; toast('تم حفظ الإعدادات');
+    await setDoc(doc(db, 'config', 'app'), { commissionPct: pct, offerText: (S.form.offer ?? S.config.offerText ?? '').trim(), topupNumber: (S.form.topup ?? S.config.topupNumber ?? '').trim() }, { merge: true });
+    S.form.commission = undefined; S.form.offer = undefined; S.form.topup = undefined; toast('تم حفظ الإعدادات');
   })
 };
 
@@ -1363,6 +1448,7 @@ function bindPanel(p) {
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
   p.querySelectorAll('[data-range]').forEach(b => b.onclick = () => { S.walletRange = b.dataset.range; render(); });
   const q = p.querySelector('#q'); if (q) q.oninput = () => onSearchInput(q.value);
+  p.querySelectorAll('[data-f]').forEach(i => i.oninput = () => { S.form[i.dataset.f] = i.value; });
   const pc = p.querySelector('#pc'); if (pc) pc.oninput = () => { S.pcText = pc.value; };
 }
 
