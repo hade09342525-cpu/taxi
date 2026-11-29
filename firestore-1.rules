@@ -1,0 +1,76 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ====== غيّر الإيميل هون ليكون إيميل المدير (نفس الإيميل اللي بالموقع) ======
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email.lower() in ['ADMIN_EMAIL_HERE'];
+    }
+    // ===========================================================================
+
+    function signedIn() { return request.auth != null; }
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isApprovedDriver() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && me().role == 'driver'
+        && me().get('approved', false) == true
+        && me().get('disabled', false) == false;
+    }
+
+    // الملفات الشخصية
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role in ['customer', 'driver']
+        && request.resource.data.get('approved', false) == false
+        && request.resource.data.get('disabled', false) == false;
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name', 'phone', 'carModel', 'plate']));
+    }
+
+    // الطلبات
+    match /orders/{id} {
+      allow create: if signedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'searching';
+      allow read: if signedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.get('driverId', '') == request.auth.uid ||
+        isAdmin() ||
+        (resource.data.status == 'searching' && isApprovedDriver())
+      );
+      allow update: if signedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.get('driverId', '') == request.auth.uid ||
+        isAdmin() ||
+        (resource.data.status == 'searching'
+          && request.resource.data.driverId == request.auth.uid
+          && isApprovedDriver())
+      );
+    }
+
+    // دفعات السائقين للمنصة
+    match /payments/{id} {
+      allow read: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
+      allow write: if isAdmin();
+    }
+
+    // أكواد الخصم: الزبون بيقدر يتحقق من كود معيّن بس ما بيقدر يشوف القائمة
+    match /promos/{code} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // إعدادات المنصة (نسبة العمولة والعرض)
+    match /config/{doc} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+  }
+}
