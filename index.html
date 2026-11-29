@@ -179,6 +179,9 @@
   .wallet span{font-size:12px;color:#CFE0DD;position:relative;z-index:1}
   .wallet.low{background:linear-gradient(135deg,#7A2B20,#B3261E)}
   .topup{border:1px solid var(--line);border-radius:16px;padding:14px;display:grid;gap:10px}
+  .nav-card{border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+  .payment-choice{display:grid;gap:8px;padding:12px;border:1px solid var(--line);border-radius:14px}
+  .payment-choice button:disabled{opacity:.55;cursor:not-allowed}
   .topup ol{padding-inline-start:20px;display:grid;gap:4px}
   .topreq{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
   .topreq small{display:block;color:var(--muted);font-size:12.5px}
@@ -392,7 +395,8 @@ const STATUS_AR = { searching: 'بالانتظار', accepted: 'السائق ب�
 const S = {
   booting: true, currency: 'new', user: null, profile: null, signingUp: false,
   authMode: 'login', authRole: 'customer', authVehicle: 'car', vehicle: 'car', err: '', showPw: false,
-  pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, centerName: '',
+  pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, routeSteps: [], centerName: '', paymentMethod: 'cash',
+  nav: { enabled: false, route: [], steps: [], stepIndex: 0, lastRouteAt: 0, lastOrigin: null, lastTargetStatus: null, currentLoc: null, summary: '', instruction: 'اضغط بدء الملاحة لتفعيل التوجيه الصوتي.' },
   q: '', results: [], shownFare: undefined,
   orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
   available: false, busy: false, confirmCancel: false, audio: null,
@@ -425,6 +429,22 @@ function haversine(a, b) {
   const R = 6371, r = x => x * Math.PI / 180;
   const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// نطاق جغرافي احتياطي لسوريا؛ نتائج البحث نفسها تُفلتر أيضاً برمز الدولة sy.
+function inSyriaBounds(p) { return !!p && p.lat >= 32.0 && p.lat <= 37.6 && p.lng >= 35.4 && p.lng <= 42.6; }
+function speakArabic(text) {
+  if (!S.nav.enabled || !('speechSynthesis' in window) || !text) return;
+  try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = 'ar'; u.rate = 0.96; u.pitch = 1; speechSynthesis.speak(u); } catch (e) {}
+}
+function maneuverText(step) {
+  const m = step?.maneuver || {}, road = step?.name ? ` باتجاه ${step.name}` : '';
+  const mod = m.modifier || '';
+  const words = { straight: 'تابع مستقيماً', slight_left: 'ميل قليلاً إلى اليسار', left: 'انعطف يساراً', sharp_left: 'انعطف يساراً بشدة', slight_right: 'ميل قليلاً إلى اليمين', right: 'انعطف يميناً', sharp_right: 'انعطف يميناً بشدة', uturn: 'قم بالدوران للخلف' };
+  if (m.type === 'arrive') return 'وصلت إلى وجهتك.';
+  if (m.type === 'depart') return 'ابدأ السير.' + road;
+  if (m.type === 'roundabout' || m.type === 'rotary') return `ادخل الدوار${m.exit ? ` وخذ المخرج ${m.exit}` : ''}${road}`;
+  return (words[mod] || 'تابع الطريق') + road + (Number(step?.distance) > 80 ? ` بعد ${Math.round(step.distance)} متر` : ' الآن');
 }
 function simplify(pts, max) {
   if (pts.length <= max) return pts;
@@ -624,15 +644,20 @@ function paint(forceFit) {
   if (!M) return;
   const o = visibleOrder();
   const p = o ? o.pickup : S.pickup, d = o ? o.dest : S.dest;
-  const route = o ? (o.route ? o.route.map(x => [x.lat, x.lng]) : null) : S.route;
+  const storedRoute = o ? (o.route ? o.route.map(x => [x.lat, x.lng]) : null) : S.route;
+  const driverMode = S.profile?.role === 'driver' && o && o.driverId === S.user?.uid && ['accepted','ontrip'].includes(o.status);
+  const route = driverMode && S.nav.enabled && S.nav.route.length ? S.nav.route : storedRoute;
   M.clear();
   if (p) M.marker(p, '#1F7A5C');
   if (d) M.marker(d, '#D6452F');
-  if (p && d) M.line(route || [[p.lat, p.lng], [d.lat, d.lng]], !route);
-  if (o && S.profile?.role === 'customer' && o.driverLoc && ['accepted', 'ontrip'].includes(o.status)) M.driver(o.driverLoc, o.driverVehicle);
+  if (driverMode && S.nav.currentLoc) M.driver(S.nav.currentLoc, S.profile?.vehicle);
+  else if (o && S.profile?.role === 'customer' && o.driverLoc && ['accepted', 'ontrip'].includes(o.status)) M.driver(o.driverLoc, o.driverVehicle);
   else M.noDriver();
-  const key = (o ? o.id : 'sel') + '|' + (p ? 1 : 0) + (d ? 1 : 0);
-  if ((forceFit || key !== paintKey) && p && d) M.fit(route || [[p.lat, p.lng], [d.lat, d.lng]]);
+  if (driverMode && S.nav.enabled && route?.length) M.line(route, false);
+  else if (p && d) M.line(route || [[p.lat, p.lng], [d.lat, d.lng]], !route);
+  const key = (o ? o.id : 'sel') + '|' + (p ? 1 : 0) + (d ? 1 : 0) + '|' + (driverMode && S.nav.enabled ? 'nav' : 'route');
+  if ((forceFit || key !== paintKey) && route?.length) M.fit(route);
+  else if ((forceFit || key !== paintKey) && p && d) M.fit([[p.lat,p.lng],[d.lat,d.lng]]);
   paintKey = key;
 }
 
@@ -655,9 +680,11 @@ async function placeName(p) {
   let name = 'نقطة على الخريطة';
   try {
     const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&accept-language=ar&lat=${p.lat}&lon=${p.lng}`);
-    const a = (await r.json()).address || {};
+    const data = await r.json();
+    const a = data.address || {};
+    if (a.country_code !== 'sy' || !inSyriaBounds(p)) return 'موقع خارج نطاق الخدمة في سوريا';
     name = [a.road || a.pedestrian || a.neighbourhood, a.suburb || a.city_district || a.city || a.town].filter(Boolean).join('، ') || name;
-  } catch (e) {}
+  } catch (e) { name = 'تعذر التحقق من الموقع داخل سوريا'; }
   geoCache.set(k, name);
   return name;
 }
@@ -669,9 +696,9 @@ function onSearchInput(v) {
   searchTimer = setTimeout(async () => {
     try {
       const c = M ? M.center() : START;
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ar&viewbox=${c.lng - .6},${c.lat + .6},${c.lng + .6},${c.lat - .6}&q=${encodeURIComponent(v)}`);
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=7&addressdetails=1&accept-language=ar&countrycodes=sy&viewbox=35.4,37.6,42.6,32.0&bounded=1&q=${encodeURIComponent(v)}`);
       const j = await r.json();
-      S.results = j.map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
+      S.results = j.filter(x => x.address?.country_code === 'sy' && inSyriaBounds({lat:+x.lat,lng:+x.lon})).map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
       if (!S.results.length) toast('ما لقينا هالمكان. جرّب اسم تاني.', true);
     } catch (e) { toast('البحث ما اشتغل. تأكد من الإنترنت.', true); }
     render();
@@ -680,22 +707,73 @@ function onSearchInput(v) {
 
 async function computeRoute() {
   const a = S.pickup, b = S.dest;
-  let km = haversine(a, b) * 1.3, coords = [[a.lat, a.lng], [b.lat, b.lng]];
+  if (!inSyriaBounds(a) || !inSyriaBounds(b)) { S.km = null; S.route = null; toast('يلا تاكسي يعمل ضمن سوريا فقط. اختر نقطتين داخل سوريا.', true); render(); return; }
+  S.km = null; S.route = null; S.routeSteps = []; render();
   try {
-    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson`);
+    const url = `https://router.project-osrm.org/route/v1/driving/${a.lng},${a.lat};${b.lng},${b.lat}?overview=full&geometries=geojson&steps=true&alternatives=false`;
+    const r = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!r.ok) throw new Error('routing-http');
     const j = await r.json();
-    if (j.routes?.[0]) {
-      km = j.routes[0].distance / 1000;
-      coords = j.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-    }
-  } catch (e) { /* تقدير الخط المستقيم */ }
+    const best = j.routes?.[0];
+    if (j.code !== 'Ok' || !best || !Array.isArray(best.geometry?.coordinates) || best.geometry.coordinates.length < 2) throw new Error('no-route');
+    const coords = best.geometry.coordinates.map(c => [c[1], c[0]]);
+    if (!coords.every(([lat,lng]) => inSyriaBounds({lat,lng}))) throw new Error('route-outside');
+    S.km = best.distance / 1000;
+    S.route = coords;
+    S.routeSteps = (best.legs || []).flatMap(l => l.steps || []);
+  } catch (e) {
+    console.warn('Route calculation failed:', e);
+    S.km = null; S.route = null; S.routeSteps = [];
+    toast('تعذر حساب طريق فعلي الآن. لم نعتمد مسافة تقديرية أو أجرة غير دقيقة؛ جرّب بعد قليل.', true);
+  }
   if (S.dest !== b) return;
-  S.km = km; S.route = coords;
   paint(true); render();
 }
 
+async function refreshDriverRoute(loc, force = false) {
+  const o = S.myOrder;
+  if (!S.nav.enabled || !o || !['accepted','ontrip'].includes(o.status) || !inSyriaBounds(loc)) return;
+  const target = o.status === 'accepted' ? o.pickup : o.dest;
+  const now = Date.now();
+  const moved = !S.nav.lastOrigin || haversine(S.nav.lastOrigin, loc) >= 0.06;
+  const targetChanged = S.nav.lastTargetStatus !== o.status;
+  if (!force && !targetChanged && (!moved || now - S.nav.lastRouteAt < 18000)) return;
+  S.nav.lastRouteAt = now; S.nav.lastOrigin = {lat:loc.lat,lng:loc.lng}; S.nav.lastTargetStatus = o.status;
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${loc.lng},${loc.lat};${target.lng},${target.lat}?overview=full&geometries=geojson&steps=true&alternatives=false`;
+    const r = await fetch(url, {headers:{Accept:'application/json'}});
+    if (!r.ok) throw new Error('routing-http');
+    const j = await r.json(), best = j.routes?.[0];
+    if (j.code !== 'Ok' || !best) throw new Error('no-route');
+    S.nav.route = best.geometry.coordinates.map(c => [c[1],c[0]]);
+    S.nav.summary = `${(best.distance / 1000).toFixed(1)} كم تقريباً · ${Math.max(1,Math.round(best.duration / 60))} دقيقة حسب بيانات الطريق`;
+    S.nav.steps = (best.legs || []).flatMap(l => l.steps || []);
+    S.nav.stepIndex = 0;
+    S.nav.instruction = maneuverText(S.nav.steps[0]);
+    speakArabic(S.nav.instruction);
+    paint(true); render();
+  } catch (e) {
+    console.warn('Driver navigation route failed:', e);
+    S.nav.instruction = 'تعذر تحديث المسار. تابع بحذر وأعد المحاولة عند توفر الاتصال.';
+    render();
+  }
+}
+
+function advanceNavigation(loc) {
+  if (!S.nav.enabled || !S.nav.steps.length) return;
+  const i = S.nav.stepIndex, step = S.nav.steps[i];
+  const at = step?.maneuver?.location;
+  if (!at) return;
+  const d = haversine(loc, {lat:at[1],lng:at[0]});
+  if (d < 0.035 && i < S.nav.steps.length - 1) {
+    S.nav.stepIndex++;
+    S.nav.instruction = maneuverText(S.nav.steps[S.nav.stepIndex]);
+    speakArabic(S.nav.instruction);
+  }
+}
+
 function clearSelection() {
-  S.pickup = S.dest = S.km = S.route = null; S.pickupName = S.destName = S.centerName = ''; S.promo = null; S.pcText = '';
+  S.pickup = S.dest = S.km = S.route = null; S.routeSteps = []; S.paymentMethod = 'cash'; S.pickupName = S.destName = S.centerName = ''; S.promo = null; S.pcText = '';
   paintKey = ''; paint();
 }
 
@@ -731,11 +809,18 @@ function syncTracking() {
       watchId = navigator.geolocation.watchPosition(pos => {
         const now = Date.now();
         if (now - lastSent < 4000 || !S.myOrder) return;
+        const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        if (!inSyriaBounds(loc)) return;
         lastSent = now;
-        updateDoc(orderRef(S.myOrder.id), { driverLoc: { lat: pos.coords.latitude, lng: pos.coords.longitude, t: now } }).catch(() => {});
+        S.nav.currentLoc = loc;
+        updateDoc(orderRef(S.myOrder.id), { driverLoc: { lat: loc.lat, lng: loc.lng, t: now } }).catch(() => {});
+        if (S.nav.enabled) { advanceNavigation(loc); refreshDriverRoute(loc); M?.setCenter(loc.lat, loc.lng, 16); paint(); }
       }, () => toast('فعّل الموقع ليشوفك الزبون على الخريطة.', true), { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 });
     }
-  } else if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  } else {
+    if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+    if (S.nav.enabled) { S.nav.enabled = false; S.nav.route = []; S.nav.steps = []; if ('speechSynthesis' in window) speechSynthesis.cancel(); }
+  }
 }
 function etaText(o) {
   if (!o.driverLoc) return '';
@@ -753,6 +838,7 @@ function stopListeners() {
   S.orders = []; S.myOrder = null; S.open = []; S.payments = []; S.topups = []; S.payLoaded = S.ordLoaded = false; lastTop = {}; paintKey = ''; prevOpen = new Set(); lastStatus = {};
   S.adm = { users: [], orders: [], payments: [], promos: [], topups: [] };
   if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  S.nav.enabled = false; S.nav.route = []; S.nav.steps = []; S.nav.currentLoc = null; S.nav.summary = ''; S.nav.lastTargetStatus = null; if ('speechSynthesis' in window) speechSynthesis.cancel();
 }
 
 let lastTop = {};
@@ -915,16 +1001,17 @@ const actions = {
     }
     S.busy = false; renderAuth();
   },
-  confirm: () => {
+  confirm: async () => {
     if (!M) return;
     const c = M.center();
+    if (!inSyriaBounds(c)) { toast('اختيار المواقع متاح داخل سوريا فقط.', true); return; }
+    const verifiedName = await placeName(c);
+    if (verifiedName === 'موقع خارج نطاق الخدمة في سوريا' || verifiedName === 'تعذر التحقق من الموقع داخل سوريا') { toast('هذا الموقع خارج سوريا. اختر نقطة داخل سوريا.', true); return; }
     if (!S.pickup) {
-      S.pickup = c; S.pickupName = S.centerName || '';
-      placeName(c).then(n => { S.pickupName = n; render(); });
+      S.pickup = c; S.pickupName = verifiedName || S.centerName || '';
     } else if (!S.dest) {
       if (haversine(S.pickup, c) < 0.05) { toast('الوجهة قريبة كتير من الانطلاق. حرّك الخريطة.', true); return; }
-      S.dest = c; S.destName = S.centerName || '';
-      placeName(c).then(n => { S.destName = n; render(); });
+      S.dest = c; S.destName = verifiedName || S.centerName || '';
       computeRoute();
     }
     S.centerName = ''; paint(); render(); updateCenterName();
@@ -952,7 +1039,7 @@ const actions = {
     await addDoc(collection(db, 'orders'), {
       customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
       pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, route,
-      km: S.km, vehicleType: S.vehicle, fareNew: base - disc, discountNew: disc, promoCode: S.promo ? S.promo.code : null,
+      km: S.km, vehicleType: S.vehicle, paymentMethod: S.paymentMethod || 'cash', paymentStatus: 'unpaid', fareNew: base - disc, discountNew: disc, promoCode: S.promo ? S.promo.code : null,
       status: 'searching', createdAt: serverTimestamp()
     });
     S.promo = null;
@@ -982,8 +1069,20 @@ const actions = {
     S.form.tpamt = S.form.tpref = ''; toast('انرسل طلب الشحن. الإدارة رح تتأكد منه.');
   }),
   reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
+  navToggle: () => {
+    if (!S.myOrder || !['accepted','ontrip'].includes(S.myOrder.status)) return;
+    S.nav.enabled = !S.nav.enabled;
+    if (S.nav.enabled) {
+      if (!navigator.geolocation) { S.nav.enabled = false; toast('المتصفح لا يدعم تحديد الموقع.', true); return; }
+      if (!S.nav.currentLoc) { navigator.geolocation.getCurrentPosition(pos => { S.nav.currentLoc = {lat:pos.coords.latitude,lng:pos.coords.longitude}; refreshDriverRoute(S.nav.currentLoc,true); paint(true); render(); }, () => { S.nav.enabled = false; toast('اسمح للموقع من إعدادات المتصفح أولاً.', true); render(); }, {enableHighAccuracy:true,timeout:12000}); }
+      else refreshDriverRoute(S.nav.currentLoc,true);
+      toast('تم تفعيل الملاحة الصوتية');
+    } else { if ('speechSynthesis' in window) speechSynthesis.cancel(); S.nav.instruction = 'تم إيقاف الملاحة الصوتية.'; S.nav.route = []; S.nav.steps = []; paint(true); }
+    render();
+  },
+  navRecenter: () => { if (S.nav.currentLoc && M) M.setCenter(S.nav.currentLoc.lat,S.nav.currentLoc.lng,17); else actions.locate(); },
   start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
-  end: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'done', doneAt: Date.now() })),
+  end: () => act(async () => { await updateDoc(orderRef(S.myOrder.id), { status: 'done', doneAt: Date.now() }); S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); }),
   rate: n => act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })),
   dismiss: () => { S.dismissed = S.myOrder.id; syncMap(); render(); },
   reset: () => { clearSelection(); render(); },
@@ -1120,12 +1219,14 @@ function customerView() {
   if (S.pickup && S.dest) {
     const cards = `<div class="vcards">${Object.entries(VEHICLES).map(([k, v]) =>
       `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${v.label}</b><small>${money(v.perKm)} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
+    const paymentRow = `<div class="payment-choice"><h3>طريقة دفع الأجرة</h3><div class="roles"><button type="button" data-payment="cash" aria-pressed="${S.paymentMethod === 'cash'}">نقداً للسائق<small>متاح الآن</small></button><button type="button" data-payment="online" aria-pressed="${S.paymentMethod === 'online'}" disabled>دفع إلكتروني<small>بانتظار تفعيل بوابة الدفع</small></button></div><p class="hint">الدفع الإلكتروني لن يُفعّل قبل ربط مزود دفع معتمد وتأكيد العملية من الخادم.</p></div>`;
     const promoRow = S.promo
       ? `<div class="status ok promo"><span>كود <b>${esc(S.promo.code)}</b> مطبّق</span><button class="btn link" data-act="removePromo">إزالة</button></div>`
       : `<div class="row promo"><input id="pc" value="${esc(S.pcText || '')}" placeholder="عندك كود خصم؟" autocomplete="off" dir="ltr"><button class="btn ghost" data-act="applyPromo" ${S.busy ? 'disabled' : ''}>تطبيق</button></div>`;
     return `<h2>اختار نوع المشوار</h2>
       ${tripCard(S.pickupName || 'عم نحدد العنوان...', S.destName || 'عم نحدد العنوان...')}
       ${cards}
+      ${paymentRow}
       ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : promoRow + fareBox(S.km, S.vehicle, { discount: discountOf(fareNew(S.km, S.vehicle)), code: S.promo && S.promo.code })}${errBox()}
       <div class="row">
         <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'لحظة...' : 'اطلب ' + VEHICLES[S.vehicle].label}</button>
@@ -1194,6 +1295,11 @@ function walletView() {
     <button class="btn ghost" data-act="home">رجوع</button>`;
 }
 
+function navigationCard(o) {
+  const target = o.status === 'accepted' ? 'نقطة انطلاق الزبون' : 'وجهة الزبون';
+  return `<div class="topup nav-card"><h3>الملاحة الصوتية — ${target}</h3><div class="status ${S.nav.enabled ? 'ok' : ''}">${esc(S.nav.instruction)}${S.nav.summary ? `<br><small>${esc(S.nav.summary)}</small>` : ''}</div><div class="row"><button class="btn" data-act="navToggle">${S.nav.enabled ? 'إيقاف الملاحة الصوتية' : 'ابدأ الملاحة الصوتية'}</button><button class="btn ghost" data-act="navRecenter">موقعي</button></div><p class="hint">تحتاج الملاحة إلى إذن الموقع واتصال بالإنترنت. تعليمات الصوت تعتمد على توفر بيانات الطريق.</p></div>`;
+}
+
 function driverView() {
   const o = visibleOrder(), p = S.profile;
   const today = new Date().toDateString();
@@ -1211,11 +1317,11 @@ function driverView() {
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
+      ${person(o.customerName, 'الزبون', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
     return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
-      ${tripCard(o.pickupName, o.destName)}${errBox()}
+      ${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${errBox()}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
     return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
@@ -1458,6 +1564,7 @@ function renderAuth() {
 function bindPanel(p) {
   p.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
   p.querySelectorAll('[data-veh]').forEach(b => b.onclick = () => { S.vehicle = b.dataset.veh; render(); });
+  p.querySelectorAll('[data-payment]').forEach(b => b.onclick = () => { if (b.dataset.payment === 'cash') { S.paymentMethod = 'cash'; render(); } });
   p.querySelectorAll('[data-res]').forEach(b => b.onclick = () => actions.res(Number(b.dataset.res)));
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
   p.querySelectorAll('[data-range]').forEach(b => b.onclick = () => { S.walletRange = b.dataset.range; render(); });
@@ -1525,7 +1632,7 @@ function render() {
 
 async function logoutNow() {
   stopListeners(); clearSelection();
-  S.profile = S.user = null; S.available = false; S.dismissed = null; S.skipped.clear(); S.err = '';
+  S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); S.profile = S.user = null; S.available = false; S.dismissed = null; S.skipped.clear(); S.err = '';
   S.q = ''; S.results = []; S.driverPage = 'home'; S.adminTab = 'home'; S.promo = null; S.form = {};
   $('#panel')._last = ''; $('#admin')._last = '';
   await signOut(auth); render();
