@@ -1,0 +1,22 @@
+/* صفحات الشروط والخصوصية و404 */
+:root{--bg:#EEF2F1;--panel:#fff;--ink:#14313A;--muted:#5B7077;--line:#DCE5E3;--taxi:#F2B705}
+@media (prefers-color-scheme:dark){:root{--bg:#0E1C1B;--panel:#162928;--ink:#E7F0EE;--muted:#9DB3AF;--line:#2A4442}}
+*{box-sizing:border-box;margin:0}
+body{font-family:"Noto Sans Arabic","Noto Naskh Arabic",Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink);line-height:2;-webkit-font-smoothing:antialiased}
+header{background:#14313A;color:#fff;padding:18px 16px}
+header .in{max-width:760px;margin:auto;display:flex;align-items:center;gap:12px}
+header img{width:44px;height:44px;border-radius:10px;object-fit:cover}
+header a{color:#F2B705;font-weight:700;text-decoration:none;margin-inline-start:auto;font-size:14px}
+main{max-width:760px;margin:20px auto 40px;padding:0 14px}
+article{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px 20px}
+h1{font-size:24px;line-height:1.6;margin-bottom:4px}
+h2{font-size:18px;margin:24px 0 6px;padding-inline-start:10px;border-inline-start:4px solid var(--taxi)}
+p,li{font-size:15.5px}
+ul{padding-inline-start:22px;margin:6px 0}
+.meta{color:var(--muted);font-size:13.5px;margin-bottom:10px}
+.box{background:rgba(242,183,5,.12);border:1px solid rgba(242,183,5,.5);border-radius:12px;padding:10px 14px;margin:14px 0;font-size:15px}
+a{color:inherit;text-underline-offset:3px}
+footer{text-align:center;color:var(--muted);font-size:13px;padding:0 14px 30px}
+.center{text-align:center;padding:60px 16px}
+.center h1{font-size:64px;color:var(--taxi)}
+.center a.btn{display:inline-block;margin-top:16px;background:var(--taxi);color:#3B2D00;font-weight:700;border-radius:12px;padding:10px 22px;text-decoration:none}

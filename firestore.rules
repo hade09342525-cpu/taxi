@@ -1,119 +1,177 @@
 rules_version = '2';
+
+/* ===========================================================================
+   قواعد أمان Firestore لتطبيق «على يمين»
+   انسخها كاملة إلى: Firebase Console > Firestore Database > Rules > Publish
+   لازم إيميل المدير هون يكون نفس ADMIN_EMAILS بملف js/config.js
+   =========================================================================== */
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    /* ---------- دوال مساعدة ---------- */
     function signedIn() { return request.auth != null; }
+
     function isAdmin() {
-      return signedIn()
-        && request.auth.token.email != null
-        && request.auth.token.email.lower() in ['hade.com.1265@gmail.com'];
+      return signedIn() && request.auth.token.email in ['hade.com.1265@gmail.com'];
     }
-    function me() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function userExists() { return signedIn() && exists(userPath()); }
+    function me() { return get(userPath()).data; }
+
+    function isActiveCustomer() {
+      return userExists() && me().role == 'customer' && me().get('disabled', false) == false;
     }
-    function isDriver() {
-      return signedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && me().role == 'driver';
+    function isActiveDriver() {
+      return userExists() && me().role == 'driver' && me().get('approved', false) == true
+             && me().get('disabled', false) == false;
     }
-    function isApprovedDriver() {
-      return signedIn()
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && me().role == 'driver'
-        && me().get('approved', false) == true
-        && me().get('disabled', false) == false;
+
+    function isStr(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+    function changedKeys() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    function configPath() { return /databases/$(database)/documents/config/app; }
+    function commissionNow() {
+      return exists(configPath()) ? get(configPath()).data.get('commissionPct', 5) : 5;
     }
-    function changedOnly(keys) {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+
+    /* ---------- المستخدمون ---------- */
+    function validNewUser(d) {
+      return d.keys().hasAll(['name', 'phone', 'role'])
+        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate'])
+        && isStr(d.name, 2, 60)
+        && isStr(d.phone, 8, 20)
+        && d.role in ['customer', 'driver']
+        && (d.role == 'customer'
+              ? d.keys().hasOnly(['name', 'phone', 'role'])
+              : (d.keys().hasAll(['vehicle', 'approved', 'disabled'])
+                 && d.vehicle in ['car', 'motor']
+                 && d.approved == false          // السائق ما بيقدر يعتمد نفسه
+                 && d.disabled == false
+                 && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
 
     match /users/{uid} {
-      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
-      allow create: if signedIn() && request.auth.uid == uid
-        && request.resource.data.role in ['customer', 'driver']
-        && request.resource.data.get('approved', false) == false
-        && request.resource.data.get('disabled', false) == false;
-      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
-        && changedOnly(['name', 'phone', 'carModel', 'plate']));
-      allow delete: if isAdmin();
+      allow get:    if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list:   if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid && validNewUser(request.resource.data);
+      // الإدارة فقط بتغيّر الموافقة والإيقاف، والمستخدم ما بيقدر يعدّل ملفه
+      allow update: if isAdmin() && changedKeys().hasOnly(['approved', 'disabled']);
+      allow delete: if false;
+    }
+
+    /* ---------- الطلبات ---------- */
+    function validNewOrder(d) {
+      return d.keys().hasAll(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'km',
+                              'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew', 'status', 'createdAt'])
+        && d.keys().hasOnly(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'pickupName', 'destName',
+                             'route', 'km', 'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew',
+                             'promoCode', 'status', 'createdAt'])
+        && d.customerId == request.auth.uid
+        && d.customerName == me().name
+        && d.customerPhone == me().phone
+        && d.status == 'searching'
+        && d.vehicleType in ['car', 'motor']
+        && d.paymentMethod == 'cash'
+        && d.paymentStatus == 'unpaid'
+        && d.pickup is map && d.pickup.lat is number && d.pickup.lng is number
+        && d.dest is map && d.dest.lat is number && d.dest.lng is number
+        && d.km is number && d.km > 0 && d.km <= 500
+        && d.fareNew is number && d.fareNew >= 0 && d.fareNew <= 1000000
+        && d.discountNew is number && d.discountNew >= 0
+        && (!('route' in d) || (d.route is list && d.route.size() <= 80))
+        && (!('pickupName' in d) || isStr(d.pickupName, 0, 300))
+        && (!('destName' in d) || isStr(d.destName, 0, 300))
+        && (!('promoCode' in d) || d.promoCode == null || isStr(d.promoCode, 1, 40))
+        && d.createdAt == request.time;
+    }
+
+    function customerMayCancel() {
+      return changedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'cancelled'
+        && resource.data.status in ['searching', 'accepted'];
+    }
+    function customerMayRate() {
+      return changedKeys().hasOnly(['rating'])
+        && resource.data.status == 'done'
+        && request.resource.data.rating is number
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
+    }
+    function driverMayAccept() {
+      return isActiveDriver()
+        && resource.data.status == 'searching'
+        && me().vehicle == resource.data.vehicleType
+        && changedKeys().hasOnly(['status', 'driverId', 'driverFirstName', 'commissionPct',
+                                  'driverVehicle', 'driverCar', 'driverPlate'])
+        && request.resource.data.status == 'accepted'
+        && request.resource.data.driverId == request.auth.uid
+        && request.resource.data.driverVehicle == me().vehicle
+        && request.resource.data.commissionPct == commissionNow();   // السائق ما بيقدر يغيّر العمولة
+    }
+    function driverMayRunTrip() {
+      return resource.data.driverId == request.auth.uid
+        && (
+          (changedKeys().hasOnly(['status'])
+             && resource.data.status == 'accepted' && request.resource.data.status == 'ontrip')
+          || (changedKeys().hasOnly(['status', 'doneAt'])
+             && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
+             && request.resource.data.doneAt is number)
+          || (changedKeys().hasOnly(['driverLoc'])
+             && resource.data.status in ['accepted', 'ontrip']
+             && request.resource.data.driverLoc.lat is number && request.resource.data.driverLoc.lng is number)
+        );
     }
 
     match /orders/{id} {
-      allow create: if signedIn()
-        && request.resource.data.customerId == request.auth.uid
-        && request.resource.data.status == 'searching'
-        && request.resource.data.paymentMethod in ['cash', 'online'];
-      allow read: if signedIn() && (
-        resource.data.customerId == request.auth.uid ||
-        resource.data.get('driverId', '') == request.auth.uid ||
-        isAdmin() ||
-        (resource.data.status == 'searching' && isApprovedDriver())
+      allow get, list: if signedIn() && (
+        isAdmin()
+        || resource.data.customerId == request.auth.uid
+        || resource.data.driverId == request.auth.uid
+        || (resource.data.status == 'searching' && isActiveDriver())
       );
-      allow update: if isAdmin() || (
-        signedIn() && resource.data.customerId == request.auth.uid
-        && resource.data.status == 'searching'
-        && request.resource.data.status == 'cancelled'
-        && changedOnly(['status'])
-      ) || (
-        signedIn() && resource.data.customerId == request.auth.uid
-        && resource.data.status == 'done'
-        && changedOnly(['rating'])
-        && request.resource.data.rating is int
-        && request.resource.data.rating >= 1
-        && request.resource.data.rating <= 5
-      ) || (
-        isApprovedDriver() && resource.data.status == 'searching'
-        && request.resource.data.status == 'accepted'
-        && request.resource.data.driverId == request.auth.uid
-        && changedOnly(['status', 'driverId', 'driverFirstName', 'commissionPct', 'driverVehicle', 'driverCar', 'driverPlate'])
-      ) || (
-        isApprovedDriver() && resource.data.get('driverId', '') == request.auth.uid
-        && resource.data.status in ['accepted', 'ontrip']
-        && changedOnly(['driverLoc'])
-        && request.resource.data.driverLoc.lat is number
-        && request.resource.data.driverLoc.lng is number
-        && request.resource.data.driverLoc.lat >= 32.0
-        && request.resource.data.driverLoc.lat <= 37.6
-        && request.resource.data.driverLoc.lng >= 35.4
-        && request.resource.data.driverLoc.lng <= 42.6
-      ) || (
-        isApprovedDriver() && resource.data.get('driverId', '') == request.auth.uid
-        && resource.data.status == 'accepted'
-        && request.resource.data.status == 'ontrip'
-        && changedOnly(['status'])
-      ) || (
-        isApprovedDriver() && resource.data.get('driverId', '') == request.auth.uid
-        && resource.data.status == 'ontrip'
-        && request.resource.data.status == 'done'
-        && changedOnly(['status', 'doneAt'])
+      allow create: if isActiveCustomer() && validNewOrder(request.resource.data);
+      allow update: if signedIn() && (
+        (resource.data.customerId == request.auth.uid && (customerMayCancel() || customerMayRate()))
+        || driverMayAccept()
+        || driverMayRunTrip()
       );
+      allow delete: if false;
     }
 
+    /* ---------- الدفعات (شحن رصيد السائقين) ---------- */
     match /payments/{id} {
-      allow read: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
-      allow create, update, delete: if isAdmin();
+      allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
+      allow create: if isAdmin();
+      allow update, delete: if false;
     }
 
+    /* ---------- طلبات شحن الرصيد ---------- */
     match /topups/{id} {
-      allow create: if isDriver()
+      allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
+      allow create: if isActiveDriver()
+        && request.resource.data.keys().hasOnly(['driverId', 'driverName', 'amountNew', 'ref', 'status', 'createdAt'])
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.status == 'pending'
         && request.resource.data.amountNew is number
-        && request.resource.data.amountNew > 0
-        && request.resource.data.ref is string
-        && request.resource.data.ref.size() >= 4;
-      allow read: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
-      allow update, delete: if isAdmin();
+        && request.resource.data.amountNew > 0 && request.resource.data.amountNew <= 100000000
+        && isStr(request.resource.data.ref, 4, 60)
+        && isStr(request.resource.data.driverName, 1, 60)
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin();
+      allow delete: if false;
     }
 
+    /* ---------- أكواد الخصم ---------- */
     match /promos/{code} {
-      allow get: if signedIn();
-      allow list: if isAdmin();
-      allow create, update, delete: if isAdmin();
+      allow get: if signedIn();          // الزبون بيتحقق من كود واحد
+      allow list: if isAdmin();          // ما حدا بيقدر يسحب قائمة الأكواد
+      allow write: if isAdmin();
     }
 
+    /* ---------- إعدادات التطبيق (العمولة، رقم الشحن، العرض) ---------- */
     match /config/{doc} {
       allow read: if signedIn();
-      allow create, update, delete: if isAdmin();
+      allow write: if isAdmin();
     }
   }
 }
