@@ -555,6 +555,20 @@ function maplibreAdapter(el) {
     if (!window.maplibregl) return reject(new Error('lib'));
     let map, loaded = false, tileErrs = 0, tilesOK = false, markers = [], pending = null, drv = null, drvAnim = 0;
     try {
+    
+    if (typeof maplibregl.setRTLTextPlugin === 'function') {
+  try {
+    maplibregl.setRTLTextPlugin(
+      'https://unpkg.com/@mapbox/mapbox-gl-rtl-text@0.3.0/dist/mapbox-gl-rtl-text.js',
+      (error) => {
+        if (error) console.warn('Arabic RTL plugin:', error);
+      },
+      true
+    );
+  } catch (e) {
+    console.warn('RTL plugin:', e);
+  }
+}
       map = new maplibregl.Map({
         container: el, style: 'https://tiles.openfreemap.org/styles/liberty',
         center: [START.lng, START.lat], zoom: 13, attributionControl: { compact: true }, dragRotate: false, pitchWithRotate: false
