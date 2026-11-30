@@ -302,3 +302,65 @@ a.iconbtn{color:inherit;text-decoration:none}
 .status a{color:inherit;font-weight:700;text-decoration:underline}
 
 a.btn{text-decoration:none;text-align:center}
+
+
+/* ===================================================================
+   لمسة الدخول والتسجيل + إصلاح خانة كلمة السر
+   =================================================================== */
+.lead{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ifield{position:relative;display:block}
+.ifield .lead{position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none;transition:color .2s,transform .2s}
+.ifield input{height:52px;padding:0 44px 0 14px;border-radius:14px;border:1.5px solid var(--line);background:var(--panel);font-size:15.5px;
+  box-shadow:0 1px 2px rgba(20,49,58,.05);transition:border-color .2s,box-shadow .2s}
+.ifield.has-tail input{padding-left:52px}               /* مكان العين: ما بيغطي على الحروف */
+.ifield input::placeholder{color:var(--muted);opacity:.55;font-weight:400}
+.ifield input:focus,.ifield input:focus-visible{outline:none;border-color:var(--taxi);box-shadow:0 0 0 4px color-mix(in srgb,var(--taxi) 24%,transparent)}
+.ifield:focus-within .lead{color:var(--taxi);transform:translateY(-50%) scale(1.1)}
+.ifield .eye{position:absolute;left:6px;right:auto;top:50%;transform:translateY(-50%);inset-inline-end:auto;color:var(--muted)}
+.ifield .eye.on{color:var(--taxi)}
+
+.rcards{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.rcard{position:relative;overflow:hidden;display:grid;justify-items:center;gap:6px;padding:16px 10px 14px;text-align:center;cursor:pointer;
+  border:2px solid var(--line);border-radius:18px;background:var(--panel);color:var(--ink);
+  transition:transform .22s,border-color .2s,box-shadow .25s,background .2s}
+.rcard .rc-ic{width:48px;height:48px;border-radius:15px;display:grid;place-items:center;background:var(--soft);color:var(--muted);transition:background .25s,color .25s,transform .3s}
+.rcard .rc-ic svg{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.rcard b{font-size:16.5px}
+.rcard small{font-size:12px;color:var(--muted);font-weight:500;line-height:1.55}
+.rcard[aria-pressed="true"]{border-color:var(--taxi);background:color-mix(in srgb,var(--taxi) 14%,var(--panel));transform:translateY(-2px);
+  box-shadow:0 12px 24px -12px color-mix(in srgb,var(--taxi) 80%,transparent)}
+.rcard[aria-pressed="true"] .rc-ic{background:var(--taxi);color:var(--taxi-ink);transform:rotate(-6deg) scale(1.05)}
+.rcard[aria-pressed="true"]::after{content:"✓";position:absolute;top:8px;inset-inline-end:9px;width:21px;height:21px;border-radius:50%;
+  background:var(--taxi);color:var(--taxi-ink);font-size:12px;font-weight:800;display:grid;place-items:center;animation:pop .35s cubic-bezier(.3,1.6,.5,1)}
+@keyframes pop{from{transform:scale(0)}to{transform:none}}
+
+.note{font-size:12.5px;color:var(--muted);background:var(--soft);padding:9px 12px;border-radius:12px;border-inline-start:3px solid var(--taxi);line-height:1.7}
+.pwm{display:flex;gap:5px;align-items:center;margin-top:-6px}
+.pwm i{flex:1;height:5px;border-radius:5px;background:var(--line);transition:background .25s}
+.pwm span{font-size:12px;color:var(--muted);min-width:56px;text-align:end;font-weight:600}
+.pwm[data-s="1"] i:nth-child(-n+1){background:var(--err)}
+.pwm[data-s="2"] i:nth-child(-n+2){background:#F59E0B}
+.pwm[data-s="3"] i:nth-child(-n+3){background:#84CC16}
+.pwm[data-s="4"] i{background:var(--ok)}
+
+/* الواجهة الترحيبية */
+.hero::before{content:"";position:absolute;inset:0 0 auto 0;height:6px;background:repeating-linear-gradient(90deg,var(--taxi) 0 14px,#14313A 14px 28px)}
+.hero h1 em{background:linear-gradient(90deg,#F2B705,#FFE08A,#F2B705);background-size:200% auto;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 4s linear infinite}
+@keyframes shine{to{background-position:200% center}}
+.hero .brand .logo{animation:floaty 3.4s ease-in-out infinite}
+@keyframes floaty{50%{transform:translateY(-4px) rotate(-4deg)}}
+.hero li{animation:rise .6s cubic-bezier(.2,.8,.2,1) both}
+.hero li:nth-child(1){animation-delay:.15s}.hero li:nth-child(2){animation-delay:.3s}.hero li:nth-child(3){animation-delay:.45s}
+.authcard .body{background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:22px 18px;box-shadow:0 24px 48px -28px rgba(20,49,58,.45)}
+.authcard h2{font-size:22px}
+
+/* تأثيرات عامة */
+.btn{position:relative;overflow:hidden}
+.btn:not(:disabled):active{transform:scale(.98)}
+.btn:disabled{opacity:.6;cursor:progress}
+.vcard{position:relative;overflow:hidden}
+.ripple{position:absolute;border-radius:50%;background:rgba(255,255,255,.45);transform:scale(0);animation:ripple .6s ease-out;pointer-events:none}
+@keyframes ripple{to{transform:scale(3);opacity:0}}
+.status.err{animation:shake .45s}
+@keyframes shake{20%{transform:translateX(7px)}40%{transform:translateX(-6px)}60%{transform:translateX(4px)}80%{transform:translateX(-2px)}}
+.map-fail{height:100%;display:grid;align-content:center;justify-items:center;gap:10px;padding:24px;text-align:center;background:var(--soft);color:var(--ink)}.map-fail span{color:var(--muted);font-size:14px}.map-fail .btn{padding:10px 22px}
