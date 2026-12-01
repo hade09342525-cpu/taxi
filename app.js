@@ -17,11 +17,14 @@ const isAdminEmail = e => ADMIN_EMAILS.some(a => a.toLowerCase() === (e || '').t
 const waLink = text => `https://wa.me/${SUPPORT.whatsapp}?text=${encodeURIComponent(text || '')}`;
 
 /* ---------- التسعير ---------- */
+/* الأسعار الافتراضية بالليرة الجديدة (الإدارة بتغيّرها من لوحة التحكم > الإعدادات) */
 const VEHICLES = {
-  car:   { label: 'سيارة',       perKm: 250 },  // 25000 قديمة للكيلو
+  car:   { label: 'سيارة',       perKm: 100 },  // 10000 قديمة للكيلو
   motor: { label: 'دراجة نارية', perKm: 75 }    // 7500 قديمة للكيلو
 };
-const fareNew = (km, type) => Math.round(VEHICLES[type].perKm * km / 5) * 5;
+/* سعر الكيلومتر الحالي: من إعدادات الإدارة إذا موجود، وإلا الافتراضي */
+const perKmOf = type => { const v = Number(S.config && S.config[type + 'PerKm']); return v > 0 ? v : VEHICLES[type].perKm; };
+const fareNew = (km, type) => Math.round(perKmOf(type) * km / 5) * 5;
 
 /* ---------- الأيقونات ---------- */
 const ic = {
@@ -50,7 +53,7 @@ const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
 /* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const PREF = {
   get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
@@ -914,7 +917,7 @@ function fareBox(km, type, opt = {}) {
   return `<div class="fare">
     <div><span>نوع المشوار</span><span>${v.label}</span></div>
     <div><span>المسافة</span><span>${km.toFixed(1)} كم</span></div>
-    <div><span>سعر الكيلومتر</span><span>${money(v.perKm)}</span></div>
+    <div><span>سعر الكيلومتر</span><span>${money(perKmOf(type || 'car'))}</span></div>
     ${disc ? `<div class="disc"><span>خصم ${esc(opt.code || '')}</span><span>- ${money(disc)}</span></div>` : ''}
     <div class="total"><span>الأجرة التقريبية</span><span data-fare="${total}">${money(total)}</span></div>
   </div>`;
@@ -1111,7 +1114,7 @@ function customerView() {
 
   if (S.pickup && S.dest) {
     const cards = `<div class="vcards">${Object.entries(VEHICLES).map(([k, v]) =>
-      `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${v.label}</b><small>${money(v.perKm)} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
+      `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${v.label}</b><small>${money(perKmOf(k))} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
     const paymentRow = `<div class="payment-choice"><h3>طريقة دفع الأجرة</h3><div class="roles"><button type="button" data-payment="cash" aria-pressed="${S.paymentMethod === 'cash'}">نقداً للكابتن<small>متاح الآن</small></button><button type="button" data-payment="online" aria-pressed="${S.paymentMethod === 'online'}" disabled>دفع إلكتروني<small>بانتظار تفعيل بوابة الدفع</small></button></div><p class="hint">الدفع الإلكتروني لن يُفعّل قبل ربط مزود دفع معتمد وتأكيد العملية من الخادم.</p></div>`;
     const promoRow = S.promo
       ? `<div class="status ok promo"><span>كود <b>${esc(S.promo.code)}</b> مطبّق</span><button class="btn link" data-act="removePromo">إزالة</button></div>`
@@ -1349,9 +1352,14 @@ function admPromos() {
         <button class="btn sm danger" data-a="pdel" data-id="${esc(p.id)}">حذف</button></div></div>`).join('') : '<p class="hint">ما في أكواد لسا.</p>'}</div>`;
 }
 
+const unitName = () => (S.currency === 'old' ? 'ليرة قديمة' : 'ليرة جديدة');
+const shownRate = type => Math.round(perKmOf(type) * (S.currency === 'old' ? 100 : 1) * 100) / 100;
 function admSettings() {
   const f = S.form;
   return `<div class="panelc"><h3>إعدادات المنصة</h3>
+      <label>سعر الكيلومتر للسيارة (${unitName()}) <input id="carkm" inputmode="numeric" value="${esc(f.carkm ?? shownRate('car'))}"></label>
+      <label>سعر الكيلومتر للدراجة النارية (${unitName()}) <input id="motorkm" inputmode="numeric" value="${esc(f.motorkm ?? shownRate('motor'))}"></label>
+      <p class="hint" style="margin-top:-4px">الأسعار بالوحدة المختارة فوق (جديدة أو قديمة). بتطبّق فوراً على الطلبات الجديدة عند كل الركاب، والرحلات الجارية ما بتتأثر.</p>
       <label>نسبة عمولة المنصة % من كل رحلة <input id="commission" inputmode="decimal" value="${esc(f.commission ?? S.config.commissionPct)}"></label>
       <label>رقم سيرياتيل كاش لاستلام الشحن <input id="topup" inputmode="tel" dir="ltr" value="${esc(f.topup ?? S.config.topupNumber ?? '')}"></label>
       <label>نص العرض (بيظهر للركاب، اتركه فاضي لإخفائه) <textarea id="offer">${esc(f.offer ?? S.config.offerText)}</textarea></label>
@@ -1415,8 +1423,16 @@ const adminActions = {
   savecfg: () => act(async () => {
     const pct = Number(S.form.commission ?? S.config.commissionPct);
     if (!(pct >= 0 && pct <= 100)) throw new Error('msg:النسبة لازم تكون بين 0 و 100.');
-    await setDoc(doc(db, 'config', 'app'), { commissionPct: pct, offerText: (S.form.offer ?? S.config.offerText ?? '').trim(), topupNumber: (S.form.topup ?? S.config.topupNumber ?? '').trim() }, { merge: true });
-    S.form.commission = undefined; S.form.offer = undefined; S.form.topup = undefined; toast('تم حفظ الإعدادات');
+    const mul = S.currency === 'old' ? 100 : 1;
+    const rate = (id, type) => {
+      const raw = S.form[id];
+      const v = raw === undefined ? perKmOf(type) : Math.round(num(raw) / mul * 100) / 100;
+      if (!(v >= 1 && v <= 100000)) throw new Error('msg:اكتب سعر كيلومتر مزبوط (' + (type === 'car' ? 'للسيارة' : 'للدراجة') + ').');
+      return v;
+    };
+    const carPerKm = rate('carkm', 'car'), motorPerKm = rate('motorkm', 'motor');
+    await setDoc(doc(db, 'config', 'app'), { commissionPct: pct, carPerKm, motorPerKm, offerText: (S.form.offer ?? S.config.offerText ?? '').trim(), topupNumber: (S.form.topup ?? S.config.topupNumber ?? '').trim() }, { merge: true });
+    S.form.commission = S.form.offer = S.form.topup = S.form.carkm = S.form.motorkm = undefined; toast('تم حفظ الإعدادات');
   })
 };
 
@@ -1596,7 +1612,7 @@ async function logoutNow() {
   await signOut(auth); render();
 }
 
-function setCurrency(c) { S.currency = c === 'old' ? 'old' : 'new'; PREF.set('cur', S.currency); render(); }
+function setCurrency(c) { S.currency = c === 'old' ? 'old' : 'new'; PREF.set('cur', S.currency); S.form.carkm = S.form.motorkm = undefined; render(); }
 
 /* =====================================================================
    القائمة الجانبية
