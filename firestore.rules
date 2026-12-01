@@ -1,7 +1,7 @@
 rules_version = '2';
 
 /* ===========================================================================
-   قواعد أمان Firestore المحدّثة لتطبيق «على يمين»
+   قواعد أمان Firestore المحدّثة (v3) لتطبيق «على يمين»
    انسخها كاملة إلى: Firebase Console > Firestore Database > Rules > Publish
    =========================================================================== */
 service cloud.firestore {
@@ -34,17 +34,19 @@ service cloud.firestore {
     }
 
     function validNewUser(d) {
-      return d.keys().hasAll(['name', 'phone', 'role'])
-        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate'])
+      return d.keys().hasAll(['name', 'email', 'phone', 'role'])
+        && d.keys().hasOnly(['name', 'email', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'walletNew', 'carModel', 'plate'])
         && isStr(d.name, 2, 60)
+        && isStr(d.email, 5, 120)
         && isStr(d.phone, 8, 20)
         && d.role in ['customer', 'driver']
         && (d.role == 'customer'
-              ? d.keys().hasOnly(['name', 'phone', 'role'])
+              ? d.keys().hasOnly(['name', 'email', 'phone', 'role'])
               : (d.keys().hasAll(['vehicle', 'approved', 'disabled'])
                  && d.vehicle in ['car', 'motor']
                  && d.approved == false
                  && d.disabled == false
+                 && (!('walletNew' in d) || (d.walletNew is number && d.walletNew >= 0))
                  && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
 
@@ -52,7 +54,6 @@ service cloud.firestore {
       allow get:    if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list:   if isAdmin();
       allow create: if signedIn() && request.auth.uid == uid && validNewUser(request.resource.data);
-      // الإدارة تعدّل الحالة والموافقة، أو الكابتن يحدّث رصيده بعد إنهاء رحلة بخصم عمولة 5% فقط
       allow update: if (isAdmin() && changedKeys().hasOnly(['approved', 'disabled']))
                     || (isActiveDriver() && request.auth.uid == uid
                         && changedKeys().hasOnly(['walletNew'])
@@ -99,7 +100,6 @@ service cloud.firestore {
         && request.resource.data.rating is number
         && request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
     }
-    // السماح للعميل بإضافة مسافة إضافية ("تقريب أكثر") أثناء الرحلة أو عند الوصول
     function customerMayExtendTrip() {
       return changedKeys().hasOnly(['extraKm', 'extraFareNew', 'dest', 'destName'])
         && resource.data.status in ['accepted', 'ontrip']

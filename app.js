@@ -65,8 +65,7 @@ const state = {
   mapEngine: null,
   mapObj: null,
   markers: {},
-  unsubs: [],
-  processingDoneOrders: new Set()
+  unsubs: []
 };
 
 /* ---------- أدوات مساعدة وحسابات التسعير والعمولة ---------- */
@@ -85,14 +84,14 @@ function esc(s) {
   }[c]));
 }
 
-function phoneToEmail(raw) {
-  const digits = String(raw || "").replace(/[^0-9]/g, "");
-  if (digits.length < 8) return "";
-  return `u${digits}@alayamin.sy`;
+function isValidEmail(raw) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(raw || "").trim());
 }
 
 function cleanPhone(raw) {
-  return String(raw || "").replace(/[^0-9+]/g, "").trim();
+  const cleaned = String(raw || "").replace(/[^0-9+]/g, "").trim();
+  const digits = cleaned.replace(/[^0-9]/g, "");
+  return digits.length >= 8 ? cleaned : "";
 }
 
 function fmtMoney(amountNew) {
@@ -337,7 +336,7 @@ function onMapCenterMoved() {
   }
 }
 
-/* ---------- شاشة الدخول وإنشاء الحساب المتجاوبة مع الهواتف والحواسب ---------- */
+/* ---------- شاشة الدخول وإنشاء الحساب (إيميل حقيقي + رقم هاتف) ---------- */
 function pwScore(pw) {
   let s = 0;
   if (pw.length >= 6) s++;
@@ -367,7 +366,7 @@ function renderAuth() {
       <ul>
         <li><svg class="i" viewBox="0 0 24 24"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>تسعيرة واضحة: سيارة 8,000 ل.س/كم وموتور 3,000 ل.س/كم (قديمة)</li>
         <li><svg class="i" viewBox="0 0 24 24"><path d="M12 21s-6-4.35-6-10a6 6 0 1 1 12 0c0 5.65-6 10-6 10z"/><circle cx="12" cy="11" r="2"/></svg>عداد مسافة إضافي لتمديد الوجهة ("تقريب أكثر") بزيادة تلقائية للأجرة</li>
-        <li><svg class="i" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>واجهة متجاوبة بالكامل مع الهواتف والحواسب</li>
+        <li><svg class="i" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>تسجيل كامل بالبريد الإلكتروني ورقم الهاتف معاً</li>
       </ul>
       <div class="road"><svg class="logo" viewBox="0 0 32 32"><use href="#logo"/></svg></div>
     </section>
@@ -380,7 +379,7 @@ function renderAuth() {
         </div>
 
         <h2>${isSignup ? "إنشاء حساب في على يمين" : "أهلاً بعودتك"}</h2>
-        <p class="hint">${isSignup ? "اختر دورك وأدخل بياناتك بدقة للبدء فوراً" : "سجّل دخولك برقم الموبايل وكلمة المرور"}</p>
+        <p class="hint">${isSignup ? "أدخل البريد الإلكتروني ورقم الهاتف واختر نوع حسابك" : "سجّل دخولك بالبريد الإلكتروني وكلمة المرور"}</p>
 
         ${isSignup ? `
           <div class="rcards" role="group" aria-label="نوع الحساب">
@@ -404,12 +403,21 @@ function renderAuth() {
           </label>
         ` : ""}
 
-        <label>رقم الموبايل ${!isSignup ? "(أو بريد الإدارة)" : ""}
+        <label>البريد الإلكتروني
           <span class="ifield">
-            <svg class="lead" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
-            <input id="fPhone" type="text" inputmode="tel" required placeholder="09XXXXXXXX" autocomplete="tel">
+            <svg class="lead" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+            <input id="fEmail" type="email" required placeholder="example@domain.com" autocomplete="email">
           </span>
         </label>
+
+        ${isSignup ? `
+          <label>رقم الهاتف (الموبايل)
+            <span class="ifield">
+              <svg class="lead" viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+              <input id="fPhone" type="tel" inputmode="tel" required minlength="8" maxlength="20" placeholder="09XXXXXXXX" autocomplete="tel">
+            </span>
+          </label>
+        ` : ""}
 
         <label>كلمة المرور
           <span class="ifield has-tail">
@@ -488,13 +496,11 @@ async function handleAuthSubmit(e) {
   const btn = $("#authSubmit");
   errEl.hidden = true;
 
-  const rawPhone = $("#fPhone").value.trim();
-  const pass = $("#fPass").value;
-  const isAdminEmail = rawPhone.includes("@");
-  const email = isAdminEmail ? rawPhone.toLowerCase() : phoneToEmail(rawPhone);
+  const email = ($("#fEmail")?.value || "").trim().toLowerCase();
+  const pass = $("#fPass")?.value || "";
 
-  if (!email) {
-    errEl.textContent = "يرجى إدخال رقم موبايل صحيح (8 أرقام على الأقل).";
+  if (!isValidEmail(email)) {
+    errEl.textContent = "يرجى إدخال بريد إلكتروني صحيح (مثال: name@example.com).";
     errEl.hidden = false;
     return;
   }
@@ -510,11 +516,12 @@ async function handleAuthSubmit(e) {
       await signInWithEmailAndPassword(auth, email, pass);
       toast("تم تسجيل الدخول بنجاح");
     } else {
-      const name = $("#fName").value.trim();
-      const phone = cleanPhone(rawPhone);
+      const name = ($("#fName")?.value || "").trim();
+      const phone = cleanPhone($("#fPhone")?.value || "");
       if (name.length < 2) throw new Error("يرجى كتابة الاسم الكامل.");
+      if (!phone) throw new Error("يرجى إدخال رقم هاتف صحيح (8 أرقام على الأقل).");
 
-      const payload = { name, phone, role: state.signupRole };
+      const payload = { name, email, phone, role: state.signupRole };
       if (state.signupRole === "driver") {
         payload.vehicle = state.signupVehicle;
         payload.approved = false;
@@ -531,15 +538,16 @@ async function handleAuthSubmit(e) {
 
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
       await setDoc(doc(db, "users", cred.user.uid), payload);
-      toast("تم إنشاء حسابك بنجاح!");
+      toast("تم إنشاء حسابك بالبريد الإلكتروني ورقم الهاتف بنجاح!");
     }
   } catch (err) {
     const code = err?.code || "";
     const mapMsg = {
-      "auth/invalid-credential": "رقم الموبايل أو كلمة المرور غير صحيحة.",
-      "auth/user-not-found": "لا يوجد حساب مسجّل بهذا الرقم.",
+      "auth/invalid-credential": "البريد الإلكتروني أو كلمة المرور غير صحيحة.",
+      "auth/user-not-found": "لا يوجد حساب مسجّل بهذا البريد الإلكتروني.",
       "auth/wrong-password": "كلمة المرور غير صحيحة.",
-      "auth/email-already-in-use": "هذا الرقم مسجّل مسبقاً، جرّب تسجيل الدخول.",
+      "auth/email-already-in-use": "هذا البريد الإلكتروني مسجّل مسبقاً، جرّب تسجيل الدخول.",
+      "auth/invalid-email": "صيغة البريد الإلكتروني غير صحيحة.",
       "auth/network-request-failed": "تعذّر الاتصال بالشبكة، تحقق من الإنترنت."
     };
     errEl.textContent = mapMsg[code] || err.message || "حدث خطأ غير متوقع.";
@@ -1000,7 +1008,6 @@ async function completeDriverTripWithCommission(trip) {
     commissionDeductedNew: commissionNew
   });
 
-  // تحديث رصيد المحفظة في مستند المستخدم أيضاً بخصم عمولة 5% تلقائياً
   try {
     const currentWallet = calcDriverWallet() - commissionNew;
     await updateDoc(doc(db, "users", state.user.uid), {
@@ -1206,7 +1213,7 @@ function renderAdmin() {
               <div class="avatar">${esc((d.name || "ك")[0])}</div>
               <div>
                 <b>${esc(d.name)}</b>
-                <small>${esc(d.phone)} · ${d.vehicle === "motor" ? "دراجة" : `سيارة (${esc(d.carModel || "-")} - ${esc(d.plate || "-")})`}</small>
+                <small>${esc(d.email || "")} · ${esc(d.phone)} · ${d.vehicle === "motor" ? "دراجة" : `سيارة (${esc(d.carModel || "-")} - ${esc(d.plate || "-")})`}</small>
               </div>
               <span class="tag ${d.disabled ? "bad" : (d.approved ? "ok" : "warn")}">${d.disabled ? "موقوف" : (d.approved ? "مفعّل" : "بانتظار الموافقة")}</span>
               ${!d.approved ? `<button class="btn go sm" data-approve="${d.id}">تفعيل</button>` : ""}

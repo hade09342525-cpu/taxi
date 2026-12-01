@@ -1,4 +1,4 @@
-// على يمين | ALA YAMIN — إعدادات التطبيق المحدّثة
+// على يمين | ALA YAMIN — إعدادات التطبيق (v3)
 export const FIREBASE_CONFIG = {
   apiKey: "YOUR_FIREBASE_API_KEY",
   authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
