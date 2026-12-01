@@ -50,7 +50,7 @@ const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
 /* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const PREF = {
   get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
@@ -64,7 +64,7 @@ applyTheme(PREF.get('theme', 'auto'));
 
 const S = {
   booting: true, currency: PREF.get('cur', 'new') === 'old' ? 'old' : 'new', user: null, profile: null, signingUp: false,
-  authMode: 'login', authRole: 'customer', authVehicle: 'car', vehicle: 'car', err: '', showPw: false,
+  authMode: 'login', authRole: 'customer', authVehicle: 'car', authStep: 0, authForm: {}, vehicle: 'car', err: '', showPw: false,
   pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, routeSteps: [], centerName: '', paymentMethod: 'cash',
   nav: { enabled: false, route: [], steps: [], stepIndex: 0, lastRouteAt: 0, lastOrigin: null, lastTargetStatus: null, currentLoc: null, summary: '', instruction: 'اضغط بدء الملاحة لتفعيل التوجيه الصوتي.' },
   q: '', results: [], shownFare: undefined,
@@ -344,7 +344,7 @@ async function initMap() {
     catch (e2) {
       console.warn('Leaflet:', e2 && e2.message);
       host.innerHTML = '<div class="map-fail"><b>الخريطة ما اشتغلت</b><span>تأكد من الإنترنت وجرّب مرة تانية.</span><button class="btn" onclick="location.reload()">حدّث الصفحة</button></div>';
-      toast('تعذّر تحميل الخريطة. تأكد من الإنترنت.', true);
+      if (S.profile) toast('تعذّر تحميل الخريطة. تأكد من الإنترنت.', true);
       return;
     }
   }
@@ -677,36 +677,92 @@ function finishLogin(user, data) {
   startListeners();
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function syncAuthForm() {
+  ['nm', 'ph', 'cm', 'pl', 'em', 'pw'].forEach(id => { const el = document.getElementById(id); if (el) S.authForm[id] = el.value; });
+}
+function authSteps() {
+  return ['role', 'you', ...(S.authRole === 'driver' && S.authVehicle === 'car' ? ['ride'] : []), 'account'];
+}
+/* تحقّق كل خطوة. بترجّع نص الخطأ أو فاضي */
+function validateStep(name) {
+  const f = S.authForm, drv = S.authRole === 'driver';
+  if (name === 'you') {
+    const nm = (f.nm || '').trim(), ph = (f.ph || '').trim();
+    if (drv ? !/^\S+\s+\S+/.test(nm) : nm.length < 2) return drv ? 'اكتب الاسم الكامل (الاسم والكنية).' : 'اكتب اسمك لنعرف شو نناديك.';
+    if (!/^\+?[0-9\s-]{8,15}$/.test(ph)) return 'رقم الهاتف مو مزبوط، دقّق عليه.';
+  }
+  if (name === 'ride' && (!(f.cm || '').trim() || !(f.pl || '').trim())) return 'اكتب نوع السيارة ورقم اللوحة.';
+  if (name === 'account') {
+    if (!EMAIL_RE.test((f.em || '').trim())) return 'اكتب إيميل مزبوط، مثل name@example.com';
+    if ((f.pw || '').length < 6) return 'كلمة السر لازم تكون 6 أحرف على الأقل.';
+  }
+  return '';
+}
+let authDir = 'fwd';
+function switchAuthMode(mode) {
+  syncAuthForm();
+  S.authMode = mode; S.authStep = 0; S.err = ''; S.info = ''; authDir = 'fwd'; renderAuth();
+}
+function authNext() {
+  syncAuthForm();
+  const steps = authSteps(), err = validateStep(steps[S.authStep]);
+  if (err) { S.err = err; renderAuth(); navigator.vibrate?.(40); return; }
+  S.err = ''; S.authStep = Math.min(S.authStep + 1, steps.length - 1); authDir = 'fwd'; renderAuth();
+}
+function authPrev() {
+  syncAuthForm(); S.err = '';
+  if (S.authStep > 0) { S.authStep--; authDir = 'back'; renderAuth(); }
+  else switchAuthMode('login');
+}
+const authPrimary = () => (S.authMode === 'signup' && S.authStep < authSteps().length - 1 ? authNext() : submitAuth());
+
 async function submitAuth() {
-  const email = $('#em').value.trim(), pass = $('#pw').value;
+  syncAuthForm();
+  const f = S.authForm, email = (f.em || '').trim(), pass = f.pw || '';
   S.err = '';
   try {
     if (S.authMode === 'signup') {
-      const name = $('#nm').value.trim(), phone = $('#ph').value.trim();
+      const steps = authSteps();
+      for (let i = 0; i < steps.length; i++) {
+        const err = validateStep(steps[i]);
+        if (err) { S.authStep = i; S.err = err; renderAuth(); return; }
+      }
       const isDriver = S.authRole === 'driver';
-      if (isDriver ? !/^\S+\s+\S+/.test(name) : name.length < 2) { S.err = isDriver ? 'اكتب الاسم الكامل (الاسم والكنية).' : 'اكتب اسمك لنعرف شو نناديك.'; render(); return; }
-      if (!/^\+?[0-9\s-]{8,15}$/.test(phone)) { S.err = 'رقم الهاتف مو مزبوط، دقّق عليه.'; render(); return; }
-      const profile = { name, phone, role: S.authRole };
+      const profile = { name: f.nm.trim(), phone: f.ph.trim(), role: S.authRole };
       if (isDriver) {
         profile.vehicle = S.authVehicle; profile.approved = false; profile.disabled = false;
-        if (S.authVehicle === 'car') {
-          const carModel = $('#cm').value.trim(), plate = $('#pl').value.trim();
-          if (!carModel || !plate) { S.err = 'اكتب نوع السيارة ورقم اللوحة.'; render(); return; }
-          profile.carModel = carModel; profile.plate = plate;
-        }
+        if (S.authVehicle === 'car') { profile.carModel = f.cm.trim(); profile.plate = f.pl.trim(); }
       }
       S.signingUp = true; S.busy = true; render();
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
       await setDoc(doc(db, 'users', cred.user.uid), profile);
       S.signingUp = false;
+      S.authForm = {}; S.authStep = 0; S.authMode = 'login';
       finishLogin(cred.user, profile);
-      toast('يا أهلا! صرت من عيلة على يمين'); navigator.vibrate?.([30, 40, 30]);
+      showWelcome(profile); navigator.vibrate?.([30, 40, 30]);
     } else {
+      if (!EMAIL_RE.test(email) || !pass) { S.err = 'اكتب الإيميل وكلمة السر.'; renderAuth(); return; }
       S.busy = true; render();
       await signInWithEmailAndPassword(auth, email, pass);
+      S.authForm = {};
     }
   } catch (e) { S.signingUp = false; S.err = authMsg(e.code); }
   S.busy = false; render();
+}
+
+/* رسالة ترحيب احتفالية بعد إنشاء الحساب */
+function showWelcome(profile) {
+  const drv = profile.role === 'driver', colors = ['#F2B705', '#FFE08A', '#FFFFFF', '#1F7A5C', '#D6452F'];
+  const conf = Array.from({ length: 36 }, (_, i) =>
+    `<i style="left:${(i * 37 + 11) % 100}%;background:${colors[i % 5]};--d:${(((i * 5) % 9) * 0.12).toFixed(2)}s;--x:${(i % 2 ? 1 : -1) * (12 + (i * 7) % 46)}px;--r:${(i * 53) % 360}deg"></i>`).join('');
+  const el = document.createElement('div');
+  el.className = 'welcome'; el.setAttribute('role', 'status');
+  el.innerHTML = `<div class="conf" aria-hidden="true">${conf}</div><div class="w-in"><div class="w-ic" aria-hidden="true">🎉</div>
+    <h2>يا أهلا فيك يا ${esc(firstName(profile.name))}!</h2>
+    <p>${drv ? 'الإدارة رح تراجع حسابك وبنبلّغك أول ما يتفعّل.' : 'ثواني ونجهّزلك كل شي. وين بدك توصل اليوم؟'}</p></div>`;
+  document.body.appendChild(el);
+  setTimeout(() => el.classList.add('out'), 2300); setTimeout(() => el.remove(), 2800);
 }
 
 async function act(fn) {
@@ -731,6 +787,8 @@ const actions = {
     deferredInstall = null; S.canInstall = false; renderAuth();
   },
   login: submitAuth,
+  next: authNext,
+  prev: authPrev,
   forgot: async () => {
     const email = ($('#em')?.value || '').trim();
     S.err = ''; S.info = '';
@@ -911,58 +969,122 @@ const searchBox = () => `<div class="search">${svg('search')}<input id="q" value
   ${S.results.length ? `<div class="results">${S.results.map((r, i) => `<button data-res="${i}">${esc(r.name)}</button>`).join('')}</div>` : ''}`;
 
 /* ---------- الواجهة: الشاشات ---------- */
-function authView() {
+const AP = {
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 7l9 6 9-6"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  phone: ic.phone,
+  car: '<path d="M5 16l1.6-5a2 2 0 0 1 1.9-1.4h7a2 2 0 0 1 1.9 1.4L19 16"/><rect x="3" y="16" width="18" height="4" rx="2"/>',
+  plate: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 12h2M11 12h2M15 12h2"/>',
+  pin: '<path d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  wheel: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.2"/><path d="M12 14.2V21M3.4 10.5l6.4 1.2M20.6 10.5l-6.4 1.2"/>',
+  arrow: '<path d="M19 12H5M11 6l-6 6 6 6"/>',
+  back: '<path d="M5 12h14M13 6l6 6-6 6"/>'
+};
+const STEP_TITLES = { role: 'مين إنت؟', you: 'عرّفنا عليك', ride: 'مركبتك', account: 'آخر خطوة وبتصير معنا' };
+const TAGLINES = ['مشوارك بنقرة وحدة', 'السعر قدامك قبل ما تطلب', 'الكابتن بيوصلك قبل ما تخلّص قهوتك', 'ركّب وارتاح، الطريق علينا', 'من الباب للباب، بأمان وراحة بال'];
+const BUBBLES = ['على يمين!', 'دقيقتين وبوصلك', 'تك تك تك', 'لا تستعجل، أنا بالطريق', 'الأجرة معروفة'];
+const greeting = () => { const h = new Date().getHours(); return h >= 5 && h < 11 ? ['☀️', 'صباح الخير'] : h >= 11 && h < 16 ? ['🌤️', 'نهارك سعيد'] : h >= 16 && h < 20 ? ['🌆', 'مساء الخير'] : ['🌙', 'سهرة حلوة']; };
+const A2_STARS = [[6, 12, 0], [14, 30, 1.2], [22, 8, .6], [31, 22, 2], [40, 10, 1.6], [48, 28, .3], [57, 7, 2.4], [66, 20, .9], [74, 11, 1.9], [82, 26, .4], [90, 9, 1.4], [95, 24, 2.2], [11, 44, 2.6], [36, 40, .8], [62, 38, 1.1], [85, 42, 2.8]];
+
+const SKY_ENC = x => encodeURIComponent(x).replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29');
+const SKY_TILE = fill => `url(data:image/svg+xml,${SKY_ENC(`<svg xmlns='http://www.w3.org/2000/svg' width='420' height='110' viewBox='0 0 420 110'><g fill='${fill}'><rect x='0' y='92' width='420' height='18'/><rect x='8' y='70' width='34' height='22'/><rect x='48' y='60' width='26' height='32'/><rect x='86' y='66' width='70' height='26'/><path d='M92 66a29 29 0 0 1 58 0z'/><rect x='120' y='26' width='2' height='11'/><circle cx='121' cy='24' r='2.6'/><rect x='160' y='28' width='7' height='64'/><path d='M158.5 28l5-10 5 10z'/><rect x='157' y='44' width='13' height='3'/><rect x='176' y='72' width='28' height='20'/><rect x='212' y='36' width='6' height='56'/><path d='M210.5 36l5.5-11 5.5 11z'/><rect x='209' y='50' width='12' height='3'/><rect x='228' y='64' width='70' height='28'/><rect x='230' y='58' width='8' height='6'/><rect x='242' y='58' width='8' height='6'/><rect x='254' y='58' width='8' height='6'/><rect x='266' y='58' width='8' height='6'/><rect x='278' y='58' width='8' height='6'/><rect x='290' y='58' width='8' height='6'/><rect x='300' y='48' width='22' height='44'/><rect x='300' y='42' width='6' height='6'/><rect x='316' y='42' width='6' height='6'/><rect x='330' y='70' width='50' height='22'/><path d='M334 70a21 21 0 0 1 42 0z'/><rect x='354' y='40' width='2' height='9'/><rect x='386' y='66' width='28' height='26'/></g></svg>`)})`;
+
+const A2_TAXI = `<svg class="a2-taxi" viewBox="0 0 130 60" aria-hidden="true" overflow="visible">
+  <defs><linearGradient id="a2beam" x1="0" x2="1"><stop offset="0" stop-color="#FFF3B0" stop-opacity=".9"/><stop offset="1" stop-color="#FFF3B0" stop-opacity="0"/></linearGradient></defs>
+  <polygon class="a2-beam" points="108,36 190,16 190,58" fill="url(#a2beam)"/>
+  <g class="a2-bob">
+    <path d="M10 40c0-7 4-11 11-12l13-14c3-3 6-4 10-4h28c5 0 8 1 11 4l14 13c8 1 13 5 13 12v6H10z" fill="#F2B705"/>
+    <path d="M30 28l8-11c.8-1 1.8-1.5 3-1.5h12v12.5z" fill="#14313A" opacity=".92"/>
+    <path d="M58 15.5h14c2 0 3.2.6 4.5 1.8L88 28H58z" fill="#14313A" opacity=".92"/>
+    <rect x="53" y="2" width="24" height="8" rx="2.5" fill="#fff"/><rect x="56" y="4" width="4" height="4" fill="#14313A"/><rect x="64" y="4" width="4" height="4" fill="#14313A"/><rect x="72" y="4" width="3" height="4" fill="#14313A"/>
+    <rect x="10" y="36" width="7" height="4" rx="1" fill="#D6452F"/><circle cx="107" cy="37" r="3.4" fill="#FFF6C2"/>
+    <rect x="14" y="40" width="94" height="3" fill="#14313A" opacity=".85"/>
+  </g>
+  <g class="a2-wheel" style="transform-origin:34px 47px"><circle cx="34" cy="47" r="9" fill="#0E1A1E"/><circle cx="34" cy="47" r="4" fill="#F2B705"/><path d="M34 40v14M27 47h14" stroke="#0E1A1E" stroke-width="1.6"/></g>
+  <g class="a2-wheel" style="transform-origin:92px 47px"><circle cx="92" cy="47" r="9" fill="#0E1A1E"/><circle cx="92" cy="47" r="4" fill="#F2B705"/><path d="M92 40v14M85 47h14" stroke="#0E1A1E" stroke-width="1.6"/></g>
+</svg>`;
+const A2_PIN = '<svg viewBox="0 0 40 52" aria-hidden="true"><path d="M20 0C9 0 1 8.4 1 19c0 14 19 33 19 33s19-19 19-33C39 8.4 31 0 20 0z" fill="#F2B705"/><circle cx="20" cy="19" r="7" fill="#14313A"/></svg>';
+
+function authShell() {
+  return `<div class="a2" data-mode="${S.authMode}">
+    <div class="a2-hero">
+      <div class="a2-scene" aria-hidden="true">
+        <div class="a2-glow"></div>
+        ${A2_STARS.map(([x, y, d]) => `<i class="a2-star" style="left:${x}%;top:${y}%;--d:${d}s"></i>`).join('')}
+        <div class="a2-sky far" style="background-image:${SKY_TILE('#2E6676')}"></div>
+        <div class="a2-sky near" style="background-image:${SKY_TILE('#0A171C')}"></div>
+        <div class="a2-pinw" style="left:14%;top:30%;--d:0s">${A2_PIN}<u></u></div>
+        <div class="a2-pinw s" style="left:82%;top:38%;--d:1.4s">${A2_PIN}<u></u></div>
+        <div class="a2-road"><div class="a2-car">${A2_TAXI}<span class="a2-bubble">${BUBBLES[0]}</span></div></div>
+      </div>
+      <div class="a2-brand">
+        <img class="a2-logo" src="logo.webp" alt="على يمين | ALA YAMIN">
+        <p class="a2-tag" id="a2tag" aria-live="off">${TAGLINES[0]}</p>
+      </div>
+    </div>
+    <div class="a2-sheet"><div class="a2-body" id="a2body"></div></div>
+  </div>`;
+}
+
+function authSheetHtml() {
   const su = S.authMode === 'signup', drv = S.authRole === 'driver';
-  const P = {
-    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/>',
-    mail: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 7l9 6 9-6"/>',
-    lock: '<rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
-    phone: ic.phone,
-    car: '<path d="M5 16l1.6-5a2 2 0 0 1 1.9-1.4h7a2 2 0 0 1 1.9 1.4L19 16"/><rect x="3" y="16" width="18" height="4" rx="2"/>',
-    plate: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 12h2M11 12h2M15 12h2"/>',
-    pin: '<path d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/>',
-    wheel: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.2"/><path d="M12 14.2V21M3.4 10.5l6.4 1.2M20.6 10.5l-6.4 1.2"/>'
-  };
-  const lead = k => `<svg class="lead" viewBox="0 0 24 24" aria-hidden="true">${P[k]}</svg>`;
-  const fld = (label, k, input, tail = '') => `<label>${label}<span class="ifield${tail ? ' has-tail' : ''}">${lead(k)}${input}${tail}</span></label>`;
-  const form = !configured
-    ? `<h2>باقي ربط Firebase</h2>
-       <p class="hint">افتح الملف وبدّل القيم داخل <code>firebaseConfig</code> بإعدادات مشروعك من Firebase، ثم افتح الصفحة من جديد.</p>`
-    : `<h2>${su ? 'انضم لعيلة على يمين' : 'يا أهلا وسهلا'}</h2>
-    <p class="hint">${su ? 'ثواني وبتصير معنا. اختار مين إنت:' : 'سجّل دخولك وخلينا نمشي.'}</p>
-    ${su ? `<div class="rcards" role="group" aria-label="نوع الحساب">
-      <button type="button" class="rcard" data-role="customer" aria-pressed="${!drv}"><span class="rc-ic"><svg viewBox="0 0 24 24" aria-hidden="true">${P.pin}</svg></span><b>راكب</b><small>بدي مشوار، وين ما كان</small></button>
-      <button type="button" class="rcard" data-role="driver" aria-pressed="${drv}"><span class="rc-ic"><svg viewBox="0 0 24 24" aria-hidden="true">${P.wheel}</svg></span><b>كابتن</b><small>بدي أستقبل طلبات وأكسب</small></button></div>
+  if (!configured) return `<h2>باقي ربط Firebase</h2><p class="hint">افتح الملف وبدّل القيم داخل <code>firebaseConfig</code> بإعدادات مشروعك من Firebase، ثم افتح الصفحة من جديد.</p>`;
+  const lead = k => `<svg class="lead" viewBox="0 0 24 24" aria-hidden="true">${AP[k]}</svg>`;
+  const fld = (label, k, input, tail = '') => `<label>${label}<span class="ifield chk${tail ? ' has-tail' : ''}">${lead(k)}${input}${tail}</span></label>`;
+  const eyeBtn = `<button type="button" class="iconbtn eye${S.showPw ? ' on' : ''}" id="eye" aria-label="إظهار أو إخفاء كلمة السر">${svg('eye')}</button>`;
+  const pwField = fld('كلمة السر', 'lock', `<input id="pw" type="${S.showPw ? 'text' : 'password'}" dir="ltr" autocomplete="${su ? 'new-password' : 'current-password'}" placeholder="${su ? '6 أحرف على الأقل' : 'كلمة السر'}">`, eyeBtn);
+  const emField = fld('الإيميل', 'mail', '<input id="em" type="email" dir="ltr" autocomplete="email" inputmode="email" placeholder="name@example.com">');
+  const legal = `<p class="legal"><a href="terms.html" target="_blank" rel="noopener">الشروط</a> · <a href="privacy.html" target="_blank" rel="noopener">الخصوصية</a> · <a href="${waLink('مرحباً، بدي مساعدة بتطبيق على يمين')}" target="_blank" rel="noopener">الدعم عبر واتساب</a></p>`;
+  const install = S.canInstall ? '<button type="button" class="btn ghost" data-act="install">ثبّت التطبيق على موبايلك</button>' : '';
+  const msgs = `${errBox()}${S.info ? `<div class="status ok" role="status">${esc(S.info)}</div>` : ''}`;
+
+  if (!su) {
+    const [em, gt] = greeting();
+    return `<h2>${gt} <span aria-hidden="true">${em}</span></h2>
+      <p class="hint">يا أهلا وسهلا! سجّل دخولك وخلينا نمشي.</p>
+      ${emField}${pwField}
+      <button type="button" class="btn link a2-forgot" data-act="forgot">نسيت كلمة السر؟</button>
+      ${msgs}
+      <button class="btn a2-cta" data-act="login" ${S.busy ? 'disabled' : ''}>${S.busy ? 'ثانية بس...' : 'دخول'}<svg viewBox="0 0 24 24" aria-hidden="true">${AP.arrow}</svg></button>
+      <button type="button" class="btn ghost" id="swap">جديد معنا؟ أنشئ حسابك</button>
+      ${install}${legal}`;
+  }
+
+  const steps = authSteps(), idx = Math.min(S.authStep, steps.length - 1), cur = steps[idx], last = idx === steps.length - 1;
+  let body = '';
+  if (cur === 'role') {
+    body = `<p class="hint">اختار نوع حسابك وكمّل. بسيطة وما بتاخد وقت.</p>
+      <div class="rcards" role="group" aria-label="نوع الحساب">
+        <button type="button" class="rcard" data-role="customer" aria-pressed="${!drv}"><span class="rc-ic"><svg viewBox="0 0 24 24" aria-hidden="true">${AP.pin}</svg></span><b>راكب</b><small>بدي مشوار، وين ما كان</small></button>
+        <button type="button" class="rcard" data-role="driver" aria-pressed="${drv}"><span class="rc-ic"><svg viewBox="0 0 24 24" aria-hidden="true">${AP.wheel}</svg></span><b>كابتن</b><small>بدي أستقبل طلبات وأكسب</small></button>
+      </div>
       ${drv ? `<div class="roles" role="group" aria-label="نوع المركبة">
         <button type="button" data-authveh="car" aria-pressed="${S.authVehicle === 'car'}">سيارة</button>
-        <button type="button" data-authveh="motor" aria-pressed="${S.authVehicle === 'motor'}">دراجة نارية</button></div>` : ''}
+        <button type="button" data-authveh="motor" aria-pressed="${S.authVehicle === 'motor'}">دراجة نارية</button></div>` : ''}`;
+  } else if (cur === 'you') {
+    body = `<p class="hint">${drv ? 'الاسم متل ما هو بالهوية، حتى نوثّق حسابك.' : 'حتى يعرف الكابتن شو يناديك وكيف يتواصل معك.'}</p>
       ${fld(drv ? 'الاسم الكامل' : 'الاسم', 'user', `<input id="nm" autocomplete="name" maxlength="60" placeholder="${drv ? 'الاسم والكنية' : 'شو بنناديك؟'}">`)}
-      ${fld('رقم الهاتف', 'phone', '<input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" maxlength="16" placeholder="+963 9xx xxx xxx">')}
-      ${drv && S.authVehicle === 'car' ? fld('نوع السيارة', 'car', '<input id="cm" autocomplete="off" maxlength="40" placeholder="مثال: كيا ريو 2015">')
-        + fld('رقم اللوحة', 'plate', '<input id="pl" autocomplete="off" maxlength="20" placeholder="رقم اللوحة">') : ''}
-      ${drv ? '<p class="note">الإدارة بتراجع حسابك أول، وبعدها بتصير تستقبل الطلبات.</p>' : ''}` : ''}
-    ${fld('الإيميل', 'mail', '<input id="em" type="email" dir="ltr" autocomplete="email" placeholder="name@example.com">')}
-    ${fld('كلمة السر', 'lock', `<input id="pw" type="${S.showPw ? 'text' : 'password'}" dir="ltr" autocomplete="${su ? 'new-password' : 'current-password'}" placeholder="${su ? '6 أحرف على الأقل' : 'كلمة السر'}">`,
-      `<button type="button" class="iconbtn eye${S.showPw ? ' on' : ''}" id="eye" aria-label="إظهار أو إخفاء كلمة السر">${svg('eye')}</button>`)}
-    ${su ? '<div class="pwm" id="pwm" data-s="0" aria-hidden="true"><i></i><i></i><i></i><i></i><span id="pwt"></span></div>' : ''}
-    ${!su ? '<button type="button" class="btn link" data-act="forgot" style="justify-self:start;padding:0">نسيت كلمة السر؟</button>' : ''}
-    ${errBox()}${S.info ? `<div class="status ok" role="status">${esc(S.info)}</div>` : ''}
-    <button class="btn" data-act="login" ${S.busy ? 'disabled' : ''}>${S.busy ? 'ثانية بس...' : su ? (drv ? 'سجّلني ككابتن' : 'يلا، أنشئ حسابي') : 'دخول'}</button>
-    <button class="btn link" id="swap">${su ? 'عندي حساب؟ سجّل دخولك' : 'جديد معنا؟ أنشئ حسابك'}</button>
-    ${S.canInstall ? '<button type="button" class="btn ghost" data-act="install">ثبّت التطبيق على موبايلك</button>' : ''}
-    ${su ? '<p class="legal">بإنشاء الحساب أنت بتوافق على <a href="terms.html" target="_blank" rel="noopener">الشروط والأحكام</a> و<a href="privacy.html" target="_blank" rel="noopener">سياسة الخصوصية</a>.</p>' : ''}
-    <p class="legal"><a href="terms.html" target="_blank" rel="noopener">الشروط</a> · <a href="privacy.html" target="_blank" rel="noopener">الخصوصية</a> · <a href="${waLink('مرحباً، بدي مساعدة بتطبيق على يمين')}" target="_blank" rel="noopener">الدعم عبر واتساب</a></p>`;
-  return `<div class="hero">
-      <div class="brand">${logo(40)}على يمين</div>
-      <h1>مشوارك <em>بنقرة وحدة</em></h1>
-      <ul>
-        <li>${svg('tag')}السعر قدامك قبل ما تطلب، ولا مفاجآت بالطريق</li>
-        <li>${svg('bolt')}طلبك بيوصل لأقرب كابتن بلمح البصر</li>
-        <li>${svg('map')}شوف كابتنك عالخريطة، خطوة بخطوة</li>
-      </ul>
-      <div class="road" aria-hidden="true">${logo(34)}</div>
+      ${fld('رقم الهاتف', 'phone', '<input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" maxlength="16" placeholder="+963 9xx xxx xxx">')}`;
+  } else if (cur === 'ride') {
+    body = `<p class="hint">معلومات سيارتك بتظهر للراكب أول ما تقبل الطلب.</p>
+      ${fld('نوع السيارة', 'car', '<input id="cm" autocomplete="off" maxlength="40" placeholder="مثال: كيا ريو 2015">')}
+      ${fld('رقم اللوحة', 'plate', '<input id="pl" autocomplete="off" maxlength="20" placeholder="رقم اللوحة">')}`;
+  } else {
+    body = `<p class="hint">${drv ? 'بعد التسجيل الإدارة بتراجع حسابك وبعدها بتبلّش تستقبل الطلبات.' : 'إيميل وكلمة سر، وبتصير جاهز.'}</p>
+      ${emField}${pwField}
+      <div class="pwm" id="pwm" data-s="0" aria-hidden="true"><i></i><i></i><i></i><i></i><span id="pwt"></span></div>
+      <p class="legal">بإنشاء الحساب أنت بتوافق على <a href="terms.html" target="_blank" rel="noopener">الشروط والأحكام</a> و<a href="privacy.html" target="_blank" rel="noopener">سياسة الخصوصية</a>.</p>`;
+  }
+  const label = last ? (S.busy ? 'ثانية بس...' : drv ? 'سجّلني ككابتن' : 'يلا، أنشئ حسابي') : 'كمّل';
+  return `<div class="a2-sh">
+      <button type="button" class="a2-back" data-act="prev" aria-label="رجوع"><svg viewBox="0 0 24 24" aria-hidden="true">${AP.back}</svg></button>
+      <div class="a2-st"><b>${STEP_TITLES[cur]}</b><small>الخطوة ${idx + 1} من ${steps.length}</small></div>
     </div>
-    <div class="authcard"><div class="body ${authAnimNext ? 'enter' : ''}">${form}</div></div>`;
+    <div class="a2-prog" role="progressbar" aria-valuemin="1" aria-valuemax="${steps.length}" aria-valuenow="${idx + 1}">${steps.map((_, i) => `<i class="${i < idx ? 'done' : i === idx ? 'now' : ''}"></i>`).join('')}</div>
+    ${body}${msgs}
+    <button class="btn a2-cta" data-act="${last ? 'login' : 'next'}" ${S.busy ? 'disabled' : ''}>${label}<svg viewBox="0 0 24 24" aria-hidden="true">${AP.arrow}</svg></button>
+    ${idx === 0 ? `<button type="button" class="btn link" id="swap">عندي حساب؟ سجّل دخولك</button>` : ''}${idx === 0 ? install + legal : ''}`;
 }
 
 function customerView() {
@@ -1318,34 +1440,85 @@ function swapHtml(el, html) {
   return true;
 }
 
-let authAnimNext = true;
+let a2Key = '', tagTimer = null, tagIdx = 0, bubIdx = 0, carBound = false;
+function startAuthFx() {
+  if (!tagTimer) {
+    tagTimer = setInterval(() => {
+      const el = document.getElementById('a2tag'), au = document.getElementById('auth');
+      if (!el || !au || au.hidden) { clearInterval(tagTimer); tagTimer = null; return; }
+      el.classList.add('swap');
+      setTimeout(() => { tagIdx = (tagIdx + 1) % TAGLINES.length; el.textContent = TAGLINES[tagIdx]; el.classList.remove('swap'); }, 350);
+    }, 3400);
+  }
+  const car = document.querySelector('.a2-car');
+  if (car && !car._fx) {
+    car._fx = true;
+    car.addEventListener('animationiteration', e => {
+      if (e.target !== car) return;
+      const b = car.querySelector('.a2-bubble'); if (b) { bubIdx = (bubIdx + 1) % BUBBLES.length; b.textContent = BUBBLES[bubIdx]; }
+    });
+  }
+}
+
+function checkField(inp) {
+  const f = inp.closest('.ifield'); if (!f) return;
+  const v = inp.value.trim(), drv = S.authRole === 'driver';
+  const ok = inp.id === 'nm' ? (drv ? /^\S+\s+\S+/.test(v) : v.length >= 2)
+    : inp.id === 'ph' ? /^\+?[0-9\s-]{8,15}$/.test(v)
+    : inp.id === 'em' ? EMAIL_RE.test(v)
+    : inp.id === 'cm' || inp.id === 'pl' ? v.length >= 2 : false;
+  f.classList.toggle('valid', ok);
+}
+
 function renderAuth() {
-  const saved = {};
-  ['nm', 'ph', 'em', 'pw', 'cm', 'pl'].forEach(id => { const el = document.getElementById(id); if (el) saved[id] = el.value; });
+  syncAuthForm();
   const a = $('#auth');
-  a.innerHTML = authView();
-  authAnimNext = false;
-  Object.entries(saved).forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.value = v; });
-  a.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
-  a.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { S.authRole = b.dataset.role; renderAuth(); });
-  a.querySelectorAll('[data-authveh]').forEach(b => b.onclick = () => { S.authVehicle = b.dataset.authveh; renderAuth(); });
-  const swap = $('#swap'); if (swap) swap.onclick = () => { S.authMode = S.authMode === 'login' ? 'signup' : 'login'; S.err = ''; S.info = ''; authAnimNext = true; renderAuth(); };
+  let a2 = a.querySelector('.a2');
+  if (!a2) { a.innerHTML = authShell(); a2 = a.querySelector('.a2'); }
+  a2.dataset.mode = S.authMode;
+  const body = $('#a2body');
+  const fo = document.activeElement && body.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' ? document.activeElement : null;
+  const focusId = fo ? fo.id : '', caret = fo ? fo.selectionStart : null;
+  const key = S.authMode + '|' + (S.authMode === 'signup' ? S.authStep + S.authRole + S.authVehicle : '');
+  const changed = key !== a2Key; a2Key = key;
+  body.className = 'a2-body' + (changed ? ' enter' + (authDir === 'back' ? ' back' : '') : '');
+  body.innerHTML = authSheetHtml();
+  if (changed) body.parentElement.scrollTop = 0;
+
+  Object.entries(S.authForm).forEach(([id, v]) => { const el = document.getElementById(id); if (el) el.value = v; });
+  body.querySelectorAll('input').forEach(i => {
+    checkField(i);
+    i.oninput = () => {
+      if (i.id === 'ph') i.value = i.value.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[^0-9+\s-]/g, '');
+      S.authForm[i.id] = i.value; checkField(i);
+    };
+    i.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); authPrimary(); } };
+  });
+  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => actions[b.dataset.act]());
+  body.querySelectorAll('[data-role]').forEach(b => b.onclick = () => { S.authRole = b.dataset.role; authDir = 'fwd'; renderAuth(); });
+  body.querySelectorAll('[data-authveh]').forEach(b => b.onclick = () => { S.authVehicle = b.dataset.authveh; authDir = 'fwd'; renderAuth(); });
+  const swap = $('#swap'); if (swap) swap.onclick = () => switchAuthMode(S.authMode === 'login' ? 'signup' : 'login');
   const eye = $('#eye'); if (eye) eye.onclick = () => { S.showPw = !S.showPw; $('#pw').type = S.showPw ? 'text' : 'password'; eye.classList.toggle('on', S.showPw); };
-  const ph = $('#ph');
-  if (ph) ph.oninput = () => { ph.value = ph.value.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[^0-9+\s-]/g, ''); };
   const pw = $('#pw'), pm = $('#pwm');
   if (pw && pm) {
     const upd = () => {
-      const x = pw.value; let s = 0;
-      if (x.length >= 6) s++; if (x.length >= 9) s++;
-      if (/[A-Za-z]/.test(x) && /\d/.test(x)) s++;
-      if (/[^A-Za-z0-9]/.test(x) || x.length >= 12) s++;
-      if (!x) s = 0;
-      pm.dataset.s = s; $('#pwt').textContent = ['', 'ضعيفة', 'مقبولة', 'منيحة', 'قوية'][s];
+      const x = pw.value; let sc = 0;
+      if (x.length >= 6) sc++; if (x.length >= 9) sc++;
+      if (/[A-Za-z]/.test(x) && /\d/.test(x)) sc++;
+      if (/[^A-Za-z0-9]/.test(x) || x.length >= 12) sc++;
+      if (!x) sc = 0;
+      pm.dataset.s = sc; $('#pwt').textContent = ['', 'ضعيفة شوي', 'مقبولة', 'منيحة', 'قوية متل الحديد'][sc];
     };
-    pw.oninput = upd; upd();
+    const prev = pw.oninput; pw.oninput = e => { prev && prev(e); upd(); }; upd();
   }
-  a.querySelectorAll('input').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') actions.login(); });
+  if (focusId) { const el = document.getElementById(focusId); if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(caret, caret); } catch (e) {} } }
+  else if (changed && S.authMode === 'signup' && S.authStep > 0) setTimeout(() => { const el = body.querySelector('input'); if (el && !el.value) el.focus({ preventScroll: true }); }, 380);
+  if (!a2._kb) {
+    a2._kb = true;
+    a2.addEventListener('focusin', e => { if (e.target.tagName === 'INPUT') a2.classList.add('kb'); });
+    a2.addEventListener('focusout', e => { setTimeout(() => { if (!a2.contains(document.activeElement) || document.activeElement.tagName !== 'INPUT') a2.classList.remove('kb'); }, 60); });
+  }
+  startAuthFx();
 }
 
 function bindPanel(p) {
@@ -1417,6 +1590,7 @@ function render() {
 async function logoutNow() {
   stopListeners(); clearSelection();
   S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); S.profile = S.user = null; S.available = false; S.dismissed = null; S.skipped.clear(); S.err = '';
+  S.authForm = {}; S.authStep = 0; S.authMode = 'login'; a2Key = '';
   S.q = ''; S.results = []; S.driverPage = 'home'; S.adminTab = 'home'; S.promo = null; S.form = {};
   $('#panel')._last = ''; $('#admin')._last = '';
   await signOut(auth); render();
