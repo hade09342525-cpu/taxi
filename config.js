@@ -1,27 +1,17 @@
-// على يمين | ALA YAMIN — إعدادات التطبيق (v3)
-export const FIREBASE_CONFIG = {
+/* ===================================================================
+   إعدادات على يمين — عدّل هون فقط
+   =================================================================== */
+
+/* إعدادات مشروع Firebase (من Project settings > Your apps) */
+export const firebaseConfig = {
   apiKey: "AIzaSyALXMeCKV8SEqrVIBReR0FU5TaCYot-_MQ",
   authDomain: "taxi-d0149.firebaseapp.com",
   projectId: "taxi-d0149",
   appId: "1:804355615226:web:040ecd9bf1bcfdd64b5c43"
 };
+
+/* إيميل المدير (لازم يكون نفس الإيميل بملف firestore.rules) */
 export const ADMIN_EMAILS = ["hade.com.1265@gmail.com"];
 
-export const SUPPORT_WHATSAPP = "963992466124";
-export const SUPPORT_DISPLAY = "0992466124";
-
-// الأسعار بالليرة الجديدة (مع معامل التحويل إلى الليرة القديمة = 100)
-// السيارة: 80 ل.س جديدة/كم = 8,000 ل.س قديمة/كم
-// الدراجة النارية (الموتورات): 30 ل.س جديدة/كم = 3,000 ل.س قديمة/كم
-export const DEFAULT_CONFIG = {
-  commissionPct: 5,
-  carBaseNew: 80,
-  carPerKmNew: 80,
-  motorBaseNew: 30,
-  motorPerKmNew: 30,
-  oldLiraMultiplier: 100,
-  topupPhone: "0992466124",
-  offerBanner: "مشوارك بأمان.. ووقتك أغلى | خصومات وعروض مستمرة داخل سوريا"
-};
-
-export const DEFAULT_CENTER = { lat: 33.5138, lng: 36.2765 }; // دمشق
+/* رقم الدعم على واتساب (بالصيغة الدولية بدون + ولا أصفار) */
+export const SUPPORT = { whatsapp: "963992466124", display: "0992466124" };
