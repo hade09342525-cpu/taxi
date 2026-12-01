@@ -1,13 +1,10 @@
 // على يمين | ALA YAMIN — إعدادات التطبيق (v3)
 export const FIREBASE_CONFIG = {
-  apiKey: "YOUR_FIREBASE_API_KEY",
-  authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
-  projectId: "YOUR_PROJECT_ID",
-  storageBucket: "YOUR_PROJECT_ID.appspot.com",
-  messagingSenderId: "YOUR_SENDER_ID",
-  appId: "YOUR_APP_ID"
+  apiKey: "AIzaSyALXMeCKV8SEqrVIBReR0FU5TaCYot-_MQ",
+  authDomain: "taxi-d0149.firebaseapp.com",
+  projectId: "taxi-d0149",
+  appId: "1:804355615226:web:040ecd9bf1bcfdd64b5c43"
 };
-
 export const ADMIN_EMAILS = ["hade.com.1265@gmail.com"];
 
 export const SUPPORT_WHATSAPP = "963992466124";
