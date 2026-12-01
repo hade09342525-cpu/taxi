@@ -1,14 +1,12 @@
 rules_version = '2';
 
 /* ===========================================================================
-   قواعد أمان Firestore لتطبيق «على يمين»
+   قواعد أمان Firestore المحدّثة لتطبيق «على يمين»
    انسخها كاملة إلى: Firebase Console > Firestore Database > Rules > Publish
-   لازم إيميل المدير هون يكون نفس ADMIN_EMAILS بملف js/config.js
    =========================================================================== */
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    /* ---------- دوال مساعدة ---------- */
     function signedIn() { return request.auth != null; }
 
     function isAdmin() {
@@ -35,7 +33,6 @@ service cloud.firestore {
       return exists(configPath()) ? get(configPath()).data.get('commissionPct', 5) : 5;
     }
 
-    /* ---------- المستخدمون ---------- */
     function validNewUser(d) {
       return d.keys().hasAll(['name', 'phone', 'role'])
         && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate'])
@@ -46,7 +43,7 @@ service cloud.firestore {
               ? d.keys().hasOnly(['name', 'phone', 'role'])
               : (d.keys().hasAll(['vehicle', 'approved', 'disabled'])
                  && d.vehicle in ['car', 'motor']
-                 && d.approved == false          // السائق ما بيقدر يعتمد نفسه
+                 && d.approved == false
                  && d.disabled == false
                  && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
@@ -55,18 +52,21 @@ service cloud.firestore {
       allow get:    if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list:   if isAdmin();
       allow create: if signedIn() && request.auth.uid == uid && validNewUser(request.resource.data);
-      // الإدارة فقط بتغيّر الموافقة والإيقاف، والمستخدم ما بيقدر يعدّل ملفه
-      allow update: if isAdmin() && changedKeys().hasOnly(['approved', 'disabled']);
+      // الإدارة تعدّل الحالة والموافقة، أو الكابتن يحدّث رصيده بعد إنهاء رحلة بخصم عمولة 5% فقط
+      allow update: if (isAdmin() && changedKeys().hasOnly(['approved', 'disabled']))
+                    || (isActiveDriver() && request.auth.uid == uid
+                        && changedKeys().hasOnly(['walletNew'])
+                        && request.resource.data.walletNew is number
+                        && request.resource.data.walletNew <= resource.data.get('walletNew', 0));
       allow delete: if false;
     }
 
-    /* ---------- الطلبات ---------- */
     function validNewOrder(d) {
       return d.keys().hasAll(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'km',
                               'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew', 'status', 'createdAt'])
         && d.keys().hasOnly(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'pickupName', 'destName',
-                             'route', 'km', 'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew',
-                             'promoCode', 'status', 'createdAt'])
+                             'route', 'km', 'extraKm', 'extraFareNew', 'vehicleType', 'paymentMethod', 'paymentStatus',
+                             'fareNew', 'discountNew', 'promoCode', 'status', 'createdAt'])
         && d.customerId == request.auth.uid
         && d.customerName == me().name
         && d.customerPhone == me().phone
@@ -77,6 +77,8 @@ service cloud.firestore {
         && d.pickup is map && d.pickup.lat is number && d.pickup.lng is number
         && d.dest is map && d.dest.lat is number && d.dest.lng is number
         && d.km is number && d.km > 0 && d.km <= 500
+        && (!('extraKm' in d) || (d.extraKm is number && d.extraKm >= 0 && d.extraKm <= 200))
+        && (!('extraFareNew' in d) || (d.extraFareNew is number && d.extraFareNew >= 0 && d.extraFareNew <= 1000000))
         && d.fareNew is number && d.fareNew >= 0 && d.fareNew <= 1000000
         && d.discountNew is number && d.discountNew >= 0
         && (!('route' in d) || (d.route is list && d.route.size() <= 80))
@@ -97,6 +99,21 @@ service cloud.firestore {
         && request.resource.data.rating is number
         && request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
     }
+    // السماح للعميل بإضافة مسافة إضافية ("تقريب أكثر") أثناء الرحلة أو عند الوصول
+    function customerMayExtendTrip() {
+      return changedKeys().hasOnly(['extraKm', 'extraFareNew', 'dest', 'destName'])
+        && resource.data.status in ['accepted', 'ontrip']
+        && request.resource.data.extraKm is number
+        && request.resource.data.extraKm >= resource.data.get('extraKm', 0)
+        && request.resource.data.extraKm <= 200
+        && request.resource.data.extraFareNew is number
+        && request.resource.data.extraFareNew >= resource.data.get('extraFareNew', 0)
+        && request.resource.data.extraFareNew <= 1000000
+        && request.resource.data.dest is map
+        && request.resource.data.dest.lat is number
+        && request.resource.data.dest.lng is number
+        && isStr(request.resource.data.destName, 1, 300);
+    }
     function driverMayAccept() {
       return isActiveDriver()
         && resource.data.status == 'searching'
@@ -106,14 +123,14 @@ service cloud.firestore {
         && request.resource.data.status == 'accepted'
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.driverVehicle == me().vehicle
-        && request.resource.data.commissionPct == commissionNow();   // السائق ما بيقدر يغيّر العمولة
+        && request.resource.data.commissionPct == commissionNow();
     }
     function driverMayRunTrip() {
       return resource.data.driverId == request.auth.uid
         && (
           (changedKeys().hasOnly(['status'])
              && resource.data.status == 'accepted' && request.resource.data.status == 'ontrip')
-          || (changedKeys().hasOnly(['status', 'doneAt'])
+          || (changedKeys().hasOnly(['status', 'doneAt', 'commissionDeductedNew'])
              && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
              && request.resource.data.doneAt is number)
           || (changedKeys().hasOnly(['driverLoc'])
@@ -131,21 +148,19 @@ service cloud.firestore {
       );
       allow create: if isActiveCustomer() && validNewOrder(request.resource.data);
       allow update: if signedIn() && (
-        (resource.data.customerId == request.auth.uid && (customerMayCancel() || customerMayRate()))
+        (resource.data.customerId == request.auth.uid && (customerMayCancel() || customerMayRate() || customerMayExtendTrip()))
         || driverMayAccept()
         || driverMayRunTrip()
       );
       allow delete: if false;
     }
 
-    /* ---------- الدفعات (شحن رصيد السائقين) ---------- */
     match /payments/{id} {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
       allow create: if isAdmin();
       allow update, delete: if false;
     }
 
-    /* ---------- طلبات شحن الرصيد ---------- */
     match /topups/{id} {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
       allow create: if isActiveDriver()
@@ -161,14 +176,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    /* ---------- أكواد الخصم ---------- */
     match /promos/{code} {
-      allow get: if signedIn();          // الزبون بيتحقق من كود واحد
-      allow list: if isAdmin();          // ما حدا بيقدر يسحب قائمة الأكواد
+      allow get: if signedIn();
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
-    /* ---------- إعدادات التطبيق (العمولة، رقم الشحن، العرض) ---------- */
     match /config/{doc} {
       allow read: if signedIn();
       allow write: if isAdmin();
