@@ -19,12 +19,19 @@ service cloud.firestore {
     function userExists() { return signedIn() && exists(userPath()); }
     function me() { return get(userPath()).data; }
 
+    /* تأكيد الرقم عبر تيليغرام: إذا الإدارة فعّلته، لازم المستخدم يكون مؤكّد رقمه.
+       الحقل phoneVerified بتكتبه فقط الإدارة أو خادم البوت (Admin SDK)، المستخدم ما بيقدر. */
+    function verifyRequired() {
+      return exists(configPath()) && get(configPath()).data.get('requirePhoneVerify', false) == true;
+    }
+    function phoneOk() { return !verifyRequired() || me().get('phoneVerified', false) == true; }
+
     function isActiveCustomer() {
-      return userExists() && me().role == 'customer' && me().get('disabled', false) == false;
+      return userExists() && me().role == 'customer' && me().get('disabled', false) == false && phoneOk();
     }
     function isActiveDriver() {
       return userExists() && me().role == 'driver' && me().get('approved', false) == true
-             && me().get('disabled', false) == false;
+             && me().get('disabled', false) == false && phoneOk();
     }
 
     function isStr(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
@@ -55,8 +62,14 @@ service cloud.firestore {
       allow get:    if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list:   if isAdmin();
       allow create: if signedIn() && request.auth.uid == uid && validNewUser(request.resource.data);
-      // الإدارة فقط بتغيّر الموافقة والإيقاف، والمستخدم ما بيقدر يعدّل ملفه
-      allow update: if isAdmin() && changedKeys().hasOnly(['approved', 'disabled']);
+      // الإدارة بتغيّر الموافقة والإيقاف وتأكيد الرقم وتوثيق الكابتن والملاحظة الإدارية.
+      // والمستخدم بيقدر يصحّح رقمه فقط قبل ما يتأكّد (وما بيقدر يوثّق نفسه).
+      allow update: if (isAdmin() && changedKeys().hasOnly(['approved', 'disabled', 'phoneVerified', 'verified', 'adminNote'])
+            && (!('adminNote' in request.resource.data) || isStr(request.resource.data.adminNote, 0, 300)))
+        || (signedIn() && request.auth.uid == uid
+            && resource.data.get('phoneVerified', false) != true
+            && changedKeys().hasOnly(['phone'])
+            && isStr(request.resource.data.phone, 8, 20));
       allow delete: if false;
     }
 
@@ -66,7 +79,7 @@ service cloud.firestore {
                               'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew', 'status', 'createdAt'])
         && d.keys().hasOnly(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'pickupName', 'destName',
                              'route', 'km', 'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew',
-                             'promoCode', 'status', 'createdAt'])
+                             'promoCode', 'note', 'status', 'createdAt'])
         && d.customerId == request.auth.uid
         && d.customerName == me().name
         && d.customerPhone == me().phone
@@ -83,6 +96,7 @@ service cloud.firestore {
         && (!('pickupName' in d) || isStr(d.pickupName, 0, 300))
         && (!('destName' in d) || isStr(d.destName, 0, 300))
         && (!('promoCode' in d) || d.promoCode == null || isStr(d.promoCode, 1, 40))
+        && (!('note' in d) || isStr(d.note, 1, 140))
         && d.createdAt == request.time;
     }
 
@@ -102,24 +116,46 @@ service cloud.firestore {
         && resource.data.status == 'searching'
         && me().vehicle == resource.data.vehicleType
         && changedKeys().hasOnly(['status', 'driverId', 'driverFirstName', 'commissionPct',
-                                  'driverVehicle', 'driverCar', 'driverPlate'])
+                                  'driverVehicle', 'driverCar', 'driverPlate', 'driverPhone', 'driverVerified'])
         && request.resource.data.status == 'accepted'
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.driverVehicle == me().vehicle
-        && request.resource.data.commissionPct == commissionNow();   // السائق ما بيقدر يغيّر العمولة
+        && request.resource.data.commissionPct == commissionNow()   // السائق ما بيقدر يغيّر العمولة
+        && (!('driverPhone' in request.resource.data) || request.resource.data.driverPhone == me().phone)
+        && (!('driverVerified' in request.resource.data)
+            || request.resource.data.driverVerified == (me().get('verified', false) == true));   // ما بيقدر يدّعي إنه موثق
     }
     function driverMayRunTrip() {
       return resource.data.driverId == request.auth.uid
         && (
           (changedKeys().hasOnly(['status'])
              && resource.data.status == 'accepted' && request.resource.data.status == 'ontrip')
-          || (changedKeys().hasOnly(['status', 'doneAt'])
+          || (changedKeys().hasOnly(['status', 'doneAt', 'actualKm', 'finalFareNew'])
              && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
-             && request.resource.data.doneAt is number)
-          || (changedKeys().hasOnly(['driverLoc'])
+             && request.resource.data.doneAt is number
+             // المسافة الفعلية والأجرة النهائية: لازم يجوا مع بعض وضمن حدود منطقية (ما بتنزل عن التقديرية ولا بتعدّي ضعفها + 500)
+             && (!('finalFareNew' in request.resource.data) || (
+                   'actualKm' in request.resource.data
+                   && request.resource.data.actualKm is number
+                   && request.resource.data.actualKm >= 0 && request.resource.data.actualKm <= 500
+                   && request.resource.data.finalFareNew is number
+                   && request.resource.data.finalFareNew >= resource.data.fareNew
+                   && request.resource.data.finalFareNew <= resource.data.fareNew * 2 + 500))
+             && (!('actualKm' in request.resource.data) || 'finalFareNew' in request.resource.data))
+          || (changedKeys().hasOnly(['driverLoc', 'tripKm'])
              && resource.data.status in ['accepted', 'ontrip']
-             && request.resource.data.driverLoc.lat is number && request.resource.data.driverLoc.lng is number)
+             && request.resource.data.driverLoc.lat is number && request.resource.data.driverLoc.lng is number
+             && (!('tripKm' in request.resource.data) || (request.resource.data.tripKm is number
+                   && request.resource.data.tripKm >= 0 && request.resource.data.tripKm <= 500)))
         );
+    }
+
+    function adminMayCancel() {
+      return isAdmin()
+        && changedKeys().hasOnly(['status', 'cancelledBy'])
+        && request.resource.data.status == 'cancelled'
+        && request.resource.data.cancelledBy == 'admin'
+        && resource.data.status in ['searching', 'accepted', 'ontrip'];
     }
 
     match /orders/{id} {
@@ -134,6 +170,7 @@ service cloud.firestore {
         (resource.data.customerId == request.auth.uid && (customerMayCancel() || customerMayRate()))
         || driverMayAccept()
         || driverMayRunTrip()
+        || adminMayCancel()
       );
       allow delete: if false;
     }
@@ -158,6 +195,39 @@ service cloud.firestore {
         && isStr(request.resource.data.driverName, 1, 60)
         && request.resource.data.createdAt == request.time;
       allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    /* ---------- طلبات تأكيد الرقم (بيكتبها المستخدم، وبيقرأها البوت) ---------- */
+    match /phoneVerifs/{uid} {
+      allow get: if isAdmin();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['token', 'createdAt'])
+        && isStr(request.resource.data.token, 16, 40)
+        && request.resource.data.createdAt == request.time;
+      allow list, delete: if false;
+    }
+
+    /* ---------- البلاغات والطوارئ (بيكتبها الراكب أو الكابتن، وبتقرأها الإدارة) ---------- */
+    function orderOf(id) { return get(/databases/$(database)/documents/orders/$(id)).data; }
+    match /reports/{id} {
+      allow get, list: if isAdmin();
+      allow create: if signedIn() && userExists()
+        && request.resource.data.keys().hasAll(['orderId', 'reporterId', 'reporterRole', 'reporterName', 'reporterPhone', 'kind', 'status', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['orderId', 'customerId', 'driverId', 'reporterId', 'reporterRole', 'reporterName',
+                                                 'reporterPhone', 'kind', 'text', 'status', 'createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.reporterRole == me().role
+        && request.resource.data.reporterName == me().name
+        && request.resource.data.reporterPhone == me().phone
+        && request.resource.data.kind in ['emergency', 'complaint']
+        && request.resource.data.status == 'open'
+        && isStr(request.resource.data.orderId, 1, 60)
+        && (orderOf(request.resource.data.orderId).customerId == request.auth.uid
+            || orderOf(request.resource.data.orderId).get('driverId', '') == request.auth.uid)
+        && (!('text' in request.resource.data) || isStr(request.resource.data.text, 0, 500))
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin() && changedKeys().hasOnly(['status', 'handledAt']);
       allow delete: if false;
     }
 

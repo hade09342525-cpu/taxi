@@ -20,11 +20,12 @@ const waLink = text => `https://wa.me/${SUPPORT.whatsapp}?text=${encodeURICompon
 /* الأسعار الافتراضية بالليرة الجديدة (الإدارة بتغيّرها من لوحة التحكم > الإعدادات) */
 const VEHICLES = {
   car:   { label: 'سيارة',       perKm: 100 },  // 10000 قديمة للكيلو
-  motor: { label: 'دراجة نارية', perKm: 75 }    // 7500 قديمة للكيلو
+  motor: { label: 'ميتور', perKm: 75 }    // 7500 قديمة للكيلو
 };
 /* سعر الكيلومتر الحالي: من إعدادات الإدارة إذا موجود، وإلا الافتراضي */
 const perKmOf = type => { const v = Number(S.config && S.config[type + 'PerKm']); return v > 0 ? v : VEHICLES[type].perKm; };
-const fareNew = (km, type) => Math.round(perKmOf(type) * km / 5) * 5;
+const minFareOf = () => { const v = Number(S.config && S.config.minFareNew); return v > 0 ? v : 0; };
+const fareNew = (km, type) => Math.max(minFareOf(), Math.round(perKmOf(type) * km / 5) * 5);
 
 /* ---------- الأيقونات ---------- */
 const ic = {
@@ -53,7 +54,7 @@ const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
 /* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.6.0';
 const PREF = {
   get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
@@ -73,12 +74,14 @@ const S = {
   q: '', results: [], shownFare: undefined,
   orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
   available: false, busy: false, confirmCancel: false, audio: null,
-  config: { commissionPct: 5, offerText: '', topupNumber: '' }, payments: [], topups: [], payLoaded: false, ordLoaded: false, promo: null, offerHidden: false,
+  config: { commissionPct: 5, offerText: '', topupNumber: '', requirePhoneVerify: false, tgBot: '' }, verifyEdit: false, verifyWaiting: false, verifyErr: '', vph: '', payments: [], topups: [], payLoaded: false, ordLoaded: false, promo: null, offerHidden: false,
   driverPage: 'home', walletRange: 'today',
-  adm: { users: [], orders: [], payments: [], promos: [], topups: [] }, adminTab: 'home', payFor: null, promoType: 'percent', form: {}
+  reportOpen: false, favEdit: false,
+  adm: { users: [], orders: [], payments: [], promos: [], topups: [], reports: [] }, adminTab: 'home', payFor: null, promoType: 'percent', form: {}
 };
 let unsubs = [], openUnsub = null, prevOpen = new Set(), lastStatus = {}, paintKey = '';
 let M = null, watchId = null, lastSent = 0;
+let tripMeters = 0, tripLast = null, tripOrderId = null, tripWeak = false, lastTripKm = null;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -90,8 +93,29 @@ const initial = n => esc((n || '?').trim().charAt(0));
 const firstName = n => (n || '').trim().split(/\s+/)[0];
 const fmtDate = o => new Date(ms(o)).toLocaleString('ar', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 const sum = (list, f) => list.reduce((s, x) => s + (f(x) || 0), 0);
+/* رقم الهاتف بصيغة دولية (+963...). بترجّع null إذا الرقم مو منطقي */
+function toE164(raw) {
+  let d = String(raw ?? '').replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/[^\d+]/g, '');
+  if (d.startsWith('00')) d = '+' + d.slice(2);
+  if (d.startsWith('+')) return /^\+[1-9]\d{7,14}$/.test(d) ? d : null;
+  if (d.startsWith('963')) d = '+' + d;
+  else if (/^09\d{8}$/.test(d)) d = '+963' + d.slice(1);
+  else if (/^9\d{8}$/.test(d)) d = '+963' + d;
+  else return null;
+  return /^\+[1-9]\d{7,14}$/.test(d) ? d : null;
+}
+const newToken = () => { const b = new Uint8Array(16); crypto.getRandomValues(b); return btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); };
 const num = v => Number(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[,٬،\s]/g, '')) || 0;
-const commOf = x => Math.round((x.fareNew || 0) * (x.commissionPct ?? S.config.commissionPct ?? 5) / 100);
+/* الأجرة المعتمدة: النهائية (بعد عدّاد الـ GPS) إذا موجودة، وإلا التقديرية */
+const fareOf = x => Number(x && x.finalFareNew != null ? x.finalFareNew : x && x.fareNew) || 0;
+const commOf = x => Math.round(fareOf(x) * (x.commissionPct ?? S.config.commissionPct ?? 5) / 100);
+/* أجرة المسافة الزايدة: ما بنحاسب إلا على اللي بيتجاوز المتوقع + هامش بسيط (اختلاف المسار) */
+const TRIP_TOLERANCE = o => Math.max(0.3, 0.1 * (o.km || 0));
+function finalFareFor(o, actualKm) {
+  const extraKm = actualKm - (o.km || 0) - TRIP_TOLERANCE(o);
+  const extra = extraKm > 0 ? Math.round(perKmOf(o.vehicleType || 'car') * extraKm / 5) * 5 : 0;
+  return o.fareNew + extra;
+}
 
 /* الرصيد المسبق = كل الشحنات - عمولات الرحلات المكتملة */
 const balanceNew = () => sum(S.payments, p => p.amountNew) - sum(S.orders.filter(x => x.status === 'done'), commOf);
@@ -539,6 +563,42 @@ function syncMap() {
   paint();
 }
 
+/* ---------- عدّاد المسافة الفعلية (أثناء الرحلة فقط) ----------
+   بنتجاهل القراءات الضعيفة (دقة أسوأ من 50م) والقفزات الغير منطقية والاهتزاز البسيط.
+   التتبع بيشتغل والتطبيق مفتوح على الشاشة؛ المتصفح ممكن يوقفه إذا انسكّرت الشاشة. */
+function trackDistance(pos, now) {
+  const o = S.myOrder;
+  if (!o || o.status !== 'ontrip' || o.driverId !== S.user?.uid) { tripLast = null; return; }
+  if (tripOrderId !== o.id) { tripOrderId = o.id; tripMeters = Number(PREF.get('trip_' + o.id, '0')) || 0; tripLast = null; }
+  const c = pos.coords, p = { lat: c.latitude, lng: c.longitude, t: now };
+  if (!inSyriaBounds(p)) return;
+  tripWeak = c.accuracy > 50;
+  if (!tripWeak) {
+    if (!tripLast) tripLast = p;
+    else {
+      const dt = (now - tripLast.t) / 1000, d = haversine(tripLast, p) * 1000;
+      if (dt > 0 && d >= 8 && d <= 800 && d / dt <= 45) { tripMeters += d; tripLast = p; PREF.set('trip_' + o.id, Math.round(tripMeters)); }
+      else if (d > 800 || (dt > 0 && d / dt > 45)) tripLast = p;      // قفزة: منعيد التثبيت بدون ما نحسبها
+    }
+  }
+  const el = document.getElementById('odoKm');
+  if (el) {
+    const km = tripMeters / 1000;
+    el.textContent = km.toFixed(2) + ' كم';
+    const ex = document.getElementById('odoFare'); if (ex) ex.textContent = money(finalFareFor(o, km));
+    const w = document.getElementById('odoWarn'); if (w) w.hidden = !tripWeak;
+  }
+}
+const odoDriverBox = o => `<div class="status ok odo"><div class="odo-r"><span>العدّاد</span><b id="odoKm">${(tripOrderId === o.id ? tripMeters / 1000 : 0).toFixed(2)} كم</b></div>
+  <div class="odo-r"><span>المتوقع</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
+  <div class="odo-r"><span>الأجرة لحد الآن</span><b id="odoFare">${money(finalFareFor(o, tripOrderId === o.id ? tripMeters / 1000 : 0))}</b></div>
+  <small id="odoWarn" hidden>إشارة الـ GPS ضعيفة. العدّاد متوقف مؤقتاً.</small></div>`;
+const odoCustomerBox = o => (o.status === 'ontrip' && o.tripKm != null)
+  ? `<div class="status odo"><div class="odo-r"><span>المسافة المقطوعة</span><b>${Number(o.tripKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div></div>` : '';
+const doneSummary = o => (o.finalFareNew != null && o.actualKm != null)
+  ? `<div class="status odo"><div class="odo-r"><span>المسافة الفعلية</span><b>${Number(o.actualKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المسافة المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
+     <div class="odo-r"><span>الأجرة التقديرية</span><b>${money(o.fareNew)}</b></div><div class="odo-r"><span>الأجرة النهائية</span><b>${money(o.finalFareNew)}</b></div></div>` : '';
+
 /* ---------- تتبع الكابتن ---------- */
 function syncTracking() {
   const o = S.myOrder;
@@ -547,12 +607,15 @@ function syncTracking() {
     if (watchId == null && navigator.geolocation) {
       watchId = navigator.geolocation.watchPosition(pos => {
         const now = Date.now();
+        trackDistance(pos, now);
         if (now - lastSent < 4000 || !S.myOrder) return;
         const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         if (!inSyriaBounds(loc)) return;
         lastSent = now;
         S.nav.currentLoc = loc;
-        updateDoc(orderRef(S.myOrder.id), { driverLoc: { lat: loc.lat, lng: loc.lng, t: now } }).catch(() => {});
+        const upd = { driverLoc: { lat: loc.lat, lng: loc.lng, t: now } };
+        if (S.myOrder.status === 'ontrip' && tripOrderId === S.myOrder.id) { lastTripKm = Math.round(tripMeters / 10) / 100; upd.tripKm = lastTripKm; }
+        updateDoc(orderRef(S.myOrder.id), upd).catch(() => {});
         if (S.nav.enabled) { advanceNavigation(loc); refreshDriverRoute(loc); M?.setCenter(loc.lat, loc.lng, 16); paint(); }
       }, () => toast('فعّل الموقع ليشوفك الراكب على الخريطة.', true), { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 });
     }
@@ -575,7 +638,7 @@ function stopListeners() {
   unsubs.forEach(u => u()); unsubs = [];
   if (openUnsub) { openUnsub(); openUnsub = null; }
   S.orders = []; S.myOrder = null; S.open = []; S.payments = []; S.topups = []; S.payLoaded = S.ordLoaded = false; lastTop = {}; paintKey = ''; prevOpen = new Set(); lastStatus = {};
-  S.adm = { users: [], orders: [], payments: [], promos: [], topups: [] };
+  S.adm = { users: [], orders: [], payments: [], promos: [], topups: [], reports: [] };
   if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
   S.nav.enabled = false; S.nav.route = []; S.nav.steps = []; S.nav.currentLoc = null; S.nav.summary = ''; S.nav.lastTargetStatus = null; if ('speechSynthesis' in window) speechSynthesis.cancel();
 }
@@ -611,7 +674,7 @@ function syncOpenListener() {
 function startListeners() {
   stopListeners();
   unsubs.push(onSnapshot(doc(db, 'config', 'app'), snap => {
-    S.config = { commissionPct: 5, offerText: '', topupNumber: '', ...(snap.data() || {}) };
+    S.config = { commissionPct: 5, offerText: '', topupNumber: '', requirePhoneVerify: false, tgBot: '', ...(snap.data() || {}) };
     render();
   }, () => {}));
   const role = S.profile.role;
@@ -644,8 +707,9 @@ function startListeners() {
     }, onErr));
     unsubs.push(onSnapshot(doc(db, 'users', S.user.uid), snap => {
       const d = snap.data(); if (!d) return;
-      const wasApproved = S.profile.approved === true;
+      const wasApproved = S.profile.approved === true, wasVerified = S.profile.phoneVerified === true;
       S.profile = { ...S.profile, ...d };
+      if (!wasVerified && d.phoneVerified === true) { S.verifyWaiting = false; toast('تم تأكيد رقمك. يا أهلا فيك!'); navigator.vibrate?.([30, 40, 30]); }
       if (!wasApproved && d.approved === true) { toast('تم اعتماد حسابك! فعّل الاستقبال وابدأ.'); notify('تم اعتماد حسابك', 'تقدر تبدأ باستقبال الطلبات الحين.', 'approved'); }
       if (d.disabled) S.available = false;
       syncOpenListener(); syncMap(); render();
@@ -655,7 +719,7 @@ function startListeners() {
 }
 
 function startAdminListeners() {
-  const key = { users: 'users', orders: 'orders', payments: 'payments', promos: 'promos', topups: 'topups' };
+  const key = { users: 'users', orders: 'orders', payments: 'payments', promos: 'promos', topups: 'topups', reports: 'reports' };
   Object.keys(key).forEach(k => {
     unsubs.push(onSnapshot(collection(db, k), snap => {
       S.adm[k] = snap.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -732,7 +796,7 @@ async function submitAuth() {
         if (err) { S.authStep = i; S.err = err; renderAuth(); return; }
       }
       const isDriver = S.authRole === 'driver';
-      const profile = { name: f.nm.trim(), phone: f.ph.trim(), role: S.authRole };
+      const profile = { name: f.nm.trim(), phone: toE164(f.ph) || f.ph.trim(), role: S.authRole };
       if (isDriver) {
         profile.vehicle = S.authVehicle; profile.approved = false; profile.disabled = false;
         if (S.authVehicle === 'car') { profile.carModel = f.cm.trim(); profile.plate = f.pl.trim(); }
@@ -844,9 +908,10 @@ const actions = {
       customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
       pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, route,
       km: S.km, vehicleType: S.vehicle, paymentMethod: S.paymentMethod || 'cash', paymentStatus: 'unpaid', fareNew: base - disc, discountNew: disc, promoCode: S.promo ? S.promo.code : null,
+      ...((S.form.onote || '').trim() ? { note: S.form.onote.trim().slice(0, 140) } : {}),
       status: 'searching', createdAt: serverTimestamp()
     });
-    S.promo = null;
+    S.promo = null; S.form.onote = '';
   }),
   cancel: () => { S.confirmCancel = true; render(); },
   cancelno: () => { S.confirmCancel = false; render(); },
@@ -860,7 +925,8 @@ const actions = {
       tx.update(orderRef(id), {
         status: 'accepted', driverId: S.user.uid,
         driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? 5,
-        driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || ''
+        driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || '',
+        driverPhone: S.profile.phone || '', driverVerified: S.profile.verified === true
       });
     });
   }),
@@ -872,6 +938,11 @@ const actions = {
     await addDoc(collection(db, 'topups'), { driverId: S.user.uid, driverName: S.profile.name, amountNew: amt, ref, status: 'pending', createdAt: serverTimestamp() });
     S.form.tpamt = S.form.tpref = ''; toast('انرسل طلب الشحن. الإدارة رح تتأكد منه.');
   }),
+  rpOpen: () => { S.reportOpen = true; render(); },
+  rpClose: () => { S.reportOpen = false; render(); },
+  rpEmergency: () => sendReport('emergency'),
+  rpComplaint: () => sendReport('complaint'),
+  favEdit: () => { S.favEdit = !S.favEdit; render(); },
   reject: () => { S.skipped.add(visibleOrder().id); syncMap(); render(); },
   navToggle: () => {
     if (!S.myOrder || !['accepted','ontrip'].includes(S.myOrder.status)) return;
@@ -886,7 +957,15 @@ const actions = {
   },
   navRecenter: () => { if (S.nav.currentLoc && M) M.setCenter(S.nav.currentLoc.lat,S.nav.currentLoc.lng,17); else actions.locate(); },
   start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
-  end: () => act(async () => { await updateDoc(orderRef(S.myOrder.id), { status: 'done', doneAt: Date.now() }); S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); }),
+  end: () => act(async () => {
+    const o = S.myOrder, upd = { status: 'done', doneAt: Date.now() };
+    if (tripOrderId === o.id && tripMeters >= 50) {
+      const km = Math.round(tripMeters / 10) / 100;
+      upd.actualKm = km; upd.finalFareNew = finalFareFor(o, km);
+    }
+    await updateDoc(orderRef(o.id), upd);
+    PREF.set('trip_' + o.id, '0'); tripMeters = 0; tripLast = null; tripOrderId = null; lastTripKm = null;
+    S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); }),
   rate: n => act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })),
   dismiss: () => { S.dismissed = S.myOrder.id; syncMap(); render(); },
   reset: () => { clearSelection(); render(); },
@@ -944,23 +1023,81 @@ const person = (name, role, phone) => `<div class="person">
   <div>${esc(name)}<small>${role}</small></div>
   <a class="call" href="tel:${esc(phone)}" aria-label="اتصال بـ ${esc(name)}">${svg('phone')}</a></div>`;
 
-function driverCard(o) {
+function driverCard(o, call = false) {
   const motor = o.driverVehicle === 'motor';
+  const badge = o.driverVerified ? '<span class="vbadge ok">✓ كابتن موثق</span>' : '<span class="vbadge warn">⚠ حساب غير موثق</span>';
   return `<div class="person">
     <div class="avatar">${initial(o.driverFirstName)}</div>
-    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}</small></div>
+    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}</small>${badge}</div>
     ${motor ? '' : `<div class="plate" aria-label="رقم اللوحة">${esc(o.driverPlate)}</div>`}
+    ${call && o.driverPhone ? `<a class="call" href="tel:${esc(o.driverPhone)}" aria-label="اتصال بالكابتن">${svg('phone')}</a>` : ''}
   </div>`;
 }
 
 /* مشاركة الرحلة مع شخص موثوق عبر واتساب (ميزة أمان، بدون خادم) */
 function shareBtn(o) {
   const car = o.driverVehicle === 'motor' ? VEHICLES.motor.label : [o.driverCar || VEHICLES.car.label, o.driverPlate].filter(Boolean).join(' - ');
-  const lines = ['رحلتي مع «على يمين»', `الكابتن: ${o.driverFirstName || ''}`, `المركبة: ${car}`,
-    `من: ${o.pickupName || ''}`, `إلى: ${o.destName || ''}`];
+  const lines = ['رحلتي مع «على يمين»', `الكابتن: ${o.driverFirstName || ''} (${o.driverVerified ? 'حساب موثق' : 'حساب غير موثق'})`];
+  if (o.driverPhone) lines.push(`هاتف الكابتن: ${o.driverPhone}`);
+  lines.push(`المركبة: ${car}`, `من: ${o.pickupName || ''}`, `إلى: ${o.destName || ''}`);
   if (o.pickup && typeof o.pickup.lat === 'number')
     lines.push(`نقطة الانطلاق: https://www.openstreetmap.org/?mlat=${o.pickup.lat}&mlon=${o.pickup.lng}#map=17/${o.pickup.lat}/${o.pickup.lng}`);
   return `<a class="btn ghost" href="https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}" target="_blank" rel="noopener">شارك رحلتي مع شخص</a>`;
+}
+
+/* تنبيه الراكب إذا كان الكابتن غير موثق */
+const unverifiedWarn = o => (o.driverFirstName && !o.driverVerified)
+  ? `<div class="warnbox" role="alert"><b>⚠ كابتنك حسابه غير موثق</b><p>الشركة لسا ما دقّقت أوراقه رسمياً، وما بتتحمّل مسؤولية تصرفاته. بتقدر تلغي الطلب قبل ما تبدأ الرحلة.</p></div>` : '';
+
+/* ملاحظة الراكب للكابتن */
+const noteBox = o => (o && o.note) ? `<div class="note" style="margin-top:2px"><b>ملاحظة الراكب:</b> ${esc(o.note)}</div>` : '';
+
+/* زر الإبلاغ / الطوارئ أثناء الرحلة (للراكب والكابتن) */
+function reportBlock(o) {
+  if (!o || !['accepted', 'ontrip'].includes(o.status)) return '';
+  if (!S.reportOpen) return `<button class="btn ghost sos" data-act="rpOpen">⚠ إبلاغ / طوارئ</button>`;
+  return `<div class="reportbox"><h3>إبلاغ سريع</h3>
+    <p class="hint">بالحالات الطارئة اتصل فوراً، وبعدها سجّل البلاغ حتى تتابعه الإدارة.</p>
+    <div class="row"><a class="btn danger" href="tel:+${SUPPORT.whatsapp}">اتصل بالدعم</a>
+      <a class="btn ghost" href="${waLink('بلاغ من تطبيق على يمين')}" target="_blank" rel="noopener">واتساب</a></div>
+    <textarea data-f="rptext" maxlength="300" placeholder="شو صار؟ (اختياري)">${esc(S.form.rptext || '')}</textarea>
+    <div class="row"><button class="btn danger" data-act="rpEmergency" ${S.busy ? 'disabled' : ''}>حالة طارئة</button>
+      <button class="btn ghost" data-act="rpComplaint" ${S.busy ? 'disabled' : ''}>إبلاغ عن مشكلة</button></div>
+    <button class="btn link" data-act="rpClose">إغلاق</button></div>`;
+}
+function sendReport(kind) {
+  return act(async () => {
+    const o = visibleOrder(); if (!o) throw new Error('msg:ما في رحلة لنبلّغ عنها.');
+    await addDoc(collection(db, 'reports'), {
+      orderId: o.id, customerId: o.customerId, driverId: o.driverId || '', kind,
+      reporterId: S.user.uid, reporterRole: S.profile.role, reporterName: S.profile.name, reporterPhone: S.profile.phone,
+      text: (S.form.rptext || '').trim().slice(0, 500), status: 'open', createdAt: serverTimestamp()
+    });
+    S.form.rptext = ''; S.reportOpen = false;
+    toast(kind === 'emergency' ? 'وصل بلاغك الطارئ للإدارة. اتصل بالدعم فوراً كمان.' : 'وصل بلاغك للإدارة وبنتواصل معك.');
+  });
+}
+
+/* العناوين المفضلة (محفوظة على الجهاز) */
+const favs = () => { try { return JSON.parse(localStorage.getItem('ay_fav') || '{}'); } catch (e) { return {}; } };
+function favRow() {
+  const f = favs();
+  const chip = (k, label) => {
+    const saved = f[k], edit = S.favEdit;
+    return `<button class="favchip ${saved ? 'on' : ''}" data-fav="${k}" type="button">${saved && !edit ? label : (edit ? 'احفظ هون كـ' + label : '＋ ' + label)}</button>`;
+  };
+  return `<div class="favs">${chip('home', 'البيت')}${chip('work', 'الشغل')}${(f.home || f.work) ? `<button class="favedit" data-act="favEdit" type="button">${S.favEdit ? 'تم' : 'تعديل'}</button>` : ''}</div>`;
+}
+async function favTap(k) {
+  const f = favs();
+  if (f[k] && !S.favEdit) { if (M) M.setCenter(f[k].lat, f[k].lng, 17); return; }
+  if (!M) return;
+  const c = M.center();
+  if (!inSyriaBounds(c)) { toast('اختار مكان داخل سوريا.', true); return; }
+  const name = S.centerName || await placeName(c) || '';
+  f[k] = { lat: c.lat, lng: c.lng, name };
+  try { localStorage.setItem('ay_fav', JSON.stringify(f)); } catch (e) {}
+  S.favEdit = false; toast(k === 'home' ? 'انحفظ مكان البيت' : 'انحفظ مكان الشغل'); render();
 }
 
 const radar = t => `<div class="radar" aria-hidden="true"><i></i><i></i><i></i><div class="core">${vIcon(t)}</div></div>`;
@@ -1009,10 +1146,8 @@ const A2_TAXI = `<svg class="a2-taxi" viewBox="0 0 130 60" aria-hidden="true" ov
 </svg>`;
 const A2_PIN = '<svg viewBox="0 0 40 52" aria-hidden="true"><path d="M20 0C9 0 1 8.4 1 19c0 14 19 33 19 33s19-19 19-33C39 8.4 31 0 20 0z" fill="#F2B705"/><circle cx="20" cy="19" r="7" fill="#14313A"/></svg>';
 
-function authShell() {
-  return `<div class="a2" data-mode="${S.authMode}">
-    <div class="a2-hero">
-      <div class="a2-scene" aria-hidden="true">
+function a2Scene() {
+  return `<div class="a2-scene" aria-hidden="true">
         <div class="a2-glow"></div>
         ${A2_STARS.map(([x, y, d]) => `<i class="a2-star" style="left:${x}%;top:${y}%;--d:${d}s"></i>`).join('')}
         <div class="a2-sky far" style="background-image:${SKY_TILE('#2E6676')}"></div>
@@ -1020,7 +1155,13 @@ function authShell() {
         <div class="a2-pinw" style="left:14%;top:30%;--d:0s">${A2_PIN}<u></u></div>
         <div class="a2-pinw s" style="left:82%;top:38%;--d:1.4s">${A2_PIN}<u></u></div>
         <div class="a2-road"><div class="a2-car">${A2_TAXI}<span class="a2-bubble">${BUBBLES[0]}</span></div></div>
-      </div>
+      </div>`;
+}
+
+function authShell() {
+  return `<div class="a2" data-mode="${S.authMode}">
+    <div class="a2-hero">
+      ${a2Scene()}
       <div class="a2-brand">
         <img class="a2-logo" src="logo.webp" alt="على يمين | ALA YAMIN">
         <p class="a2-tag" id="a2tag" aria-live="off">${TAGLINES[0]}</p>
@@ -1064,11 +1205,12 @@ function authSheetHtml() {
       </div>
       ${drv ? `<div class="roles" role="group" aria-label="نوع المركبة">
         <button type="button" data-authveh="car" aria-pressed="${S.authVehicle === 'car'}">سيارة</button>
-        <button type="button" data-authveh="motor" aria-pressed="${S.authVehicle === 'motor'}">دراجة نارية</button></div>` : ''}`;
+        <button type="button" data-authveh="motor" aria-pressed="${S.authVehicle === 'motor'}">ميتور</button></div>` : ''}`;
   } else if (cur === 'you') {
     body = `<p class="hint">${drv ? 'الاسم متل ما هو بالهوية، حتى نوثّق حسابك.' : 'حتى يعرف الكابتن شو يناديك وكيف يتواصل معك.'}</p>
       ${fld(drv ? 'الاسم الكامل' : 'الاسم', 'user', `<input id="nm" autocomplete="name" maxlength="60" placeholder="${drv ? 'الاسم والكنية' : 'شو بنناديك؟'}">`)}
-      ${fld('رقم الهاتف', 'phone', '<input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" maxlength="16" placeholder="+963 9xx xxx xxx">')}`;
+      ${fld('رقم الهاتف', 'phone', '<input id="ph" inputmode="tel" dir="ltr" autocomplete="tel" maxlength="16" placeholder="+963 9xx xxx xxx">')}
+      ${drv ? '<div class="note"><b>مهم تعرفه قبل ما تكمّل</b><br>إنشاء الحساب ما بيعني توثيقه. التوثيق بيتم بزيارة مكتب الشركة أو بالتواصل المباشر لتدقيق أوراقك الرسمية.<br><b>الحساب غير الموثق</b> هو حساب لسا ما كملت الشركة التحقق من بيانات صاحبه وأوراقه، ولهيك ما بتتحمّل مسؤولية تصرفاته، وبيظهر للراكب بوضوح كحساب غير موثق.</div>' : ''}`;
   } else if (cur === 'ride') {
     body = `<p class="hint">معلومات سيارتك بتظهر للراكب أول ما تقبل الطلب.</p>
       ${fld('نوع السيارة', 'car', '<input id="cm" autocomplete="off" maxlength="40" placeholder="مثال: كيا ريو 2015">')}
@@ -1094,7 +1236,7 @@ function customerView() {
   const o = visibleOrder();
   if (o && o.status === 'done')
     return `${stepper('done')}<h2>وصلت بالسلامة</h2>
-      <div class="status ok">الحمد لله عالسلامة! الأجرة: <b>${money(o.fareNew)}</b></div>
+      <div class="status ok">الحمد لله عالسلامة! الأجرة: <b>${money(fareOf(o))}</b></div>${doneSummary(o)}
       ${o.driverFirstName ? driverCard(o) : ''}
       <div><h3 style="text-align:center;margin-bottom:6px">${o.rating ? 'شكراً على تقييمك' : 'كيف كان المشوار؟'}</h3>${stars(o)}</div>
       ${tripCard(o.pickupName, o.destName)}
@@ -1104,10 +1246,12 @@ function customerView() {
     const eta = etaText(o);
     return `${stepper(o.status)}${o.status === 'searching' ? radar(o.vehicleType) : ''}
       <div class="status ${o.status === 'searching' ? '' : 'ok'}">${msg}${eta ? `<br><span class="eta">${eta}</span>` : ''}</div>
-      ${o.driverFirstName ? driverCard(o) : ''}
-      ${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
+      ${o.driverFirstName ? driverCard(o, true) : ''}
+      ${o.status === 'accepted' ? unverifiedWarn(o) : ''}
+      ${odoCustomerBox(o)}${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
       ${o.status !== 'searching' && o.driverFirstName ? shareBtn(o) : ''}
-      ${o.status === 'searching' ? (S.confirmCancel
+      ${reportBlock(o)}
+      ${['searching', 'accepted'].includes(o.status) ? (S.confirmCancel
         ? `<div class="row"><button class="btn danger" data-act="cancelyes" ${S.busy ? 'disabled' : ''}>نعم، ألغي</button><button class="btn ghost" data-act="cancelno">رجوع</button></div>`
         : `<button class="btn ghost" data-act="cancel">إلغاء الطلب</button>`) : ''}`;
   }
@@ -1119,11 +1263,12 @@ function customerView() {
     const promoRow = S.promo
       ? `<div class="status ok promo"><span>كود <b>${esc(S.promo.code)}</b> مطبّق</span><button class="btn link" data-act="removePromo">إزالة</button></div>`
       : `<div class="row promo"><input id="pc" value="${esc(S.pcText || '')}" placeholder="عندك كود خصم؟" autocomplete="off" dir="ltr"><button class="btn ghost" data-act="applyPromo" ${S.busy ? 'disabled' : ''}>تطبيق</button></div>`;
+    const noteRow = `<label class="onote">ملاحظة للكابتن (اختياري)<textarea data-f="onote" maxlength="140" placeholder="مثلاً: بنزل عند الجسر، أو في معي شنطة كبيرة">${esc(S.form.onote || '')}</textarea></label>`;
     return `<h2>اختار نوع المشوار</h2>
       ${tripCard(S.pickupName || 'عم نحدد العنوان...', S.destName || 'عم نحدد العنوان...')}
       ${cards}
       ${paymentRow}
-      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : promoRow + fareBox(S.km, S.vehicle, { discount: discountOf(fareNew(S.km, S.vehicle)), code: S.promo && S.promo.code })}${errBox()}
+      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : promoRow + fareBox(S.km, S.vehicle, { discount: discountOf(fareNew(S.km, S.vehicle)), code: S.promo && S.promo.code })}${S.km == null ? '' : noteRow}${errBox()}
       <div class="row">
         <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'ثانية بس...' : 'اطلب ' + VEHICLES[S.vehicle].label}</button>
         <button class="btn ghost" data-act="reset">إعادة التحديد</button>
@@ -1137,6 +1282,7 @@ function customerView() {
   return `<h2>${isP ? `وين رايح يا ${esc(firstName(S.profile.name))}؟` : 'وين بدك توصل؟'}</h2>
     ${offer}
     ${searchBox()}
+    ${favRow()}
     ${!isP ? `<div class="status ok">الانطلاق: ${esc(S.pickupName || 'تم التحديد')}</div>` : ''}
     <div class="cname ${isP ? '' : 'dest'}"><span class="dot"></span><span id="cname">${esc(S.centerName || 'حرّك الخريطة لاختيار المكان')}</span></div>
     <p class="hint">${isP ? 'حرّك الخريطة لحد ما الدبوس يصير على نقطة الانطلاق.' : 'الحين حرّك الخريطة لحد ما الدبوس يصير على الوجهة.'}</p>${errBox()}
@@ -1145,7 +1291,7 @@ function customerView() {
       ${isP ? `<button class="btn ghost" data-act="locate">${svg('locate')}موقعي</button>` : `<button class="btn ghost" data-act="reset">رجوع</button>`}
     </div>
     ${isP && hist.length ? `<h3>آخر رحلاتك</h3><div class="hist">${hist.map(h =>
-      `<div><span>${esc(h.destName || 'رحلة')}<br><small>${new Date(ms(h)).toLocaleDateString('ar', { day: 'numeric', month: 'short' })}</small></span><b>${money(h.fareNew)}</b></div>`).join('')}</div>` : ''}`;
+      `<div><span>${esc(h.destName || 'رحلة')}<br><small>${new Date(ms(h)).toLocaleDateString('ar', { day: 'numeric', month: 'short' })}</small></span><b>${money(fareOf(h))}</b></div>`).join('')}</div>` : ''}`;
 }
 
 function balanceCard() {
@@ -1173,7 +1319,7 @@ function walletView() {
   const sod = new Date(); sod.setHours(0, 0, 0, 0);
   const start = S.walletRange === 'today' ? sod.getTime() : S.walletRange === 'week' ? Date.now() - 7 * 864e5 : 0;
   const list = done.filter(x => ms(x) >= start).sort((a, b) => ms(b) - ms(a));
-  const gross = sum(list, x => x.fareNew), com = sum(list, commOf);
+  const gross = sum(list, fareOf), com = sum(list, commOf);
   const rng = [['today', 'اليوم'], ['week', '7 أيام'], ['all', 'الكل']];
   return `<h2>المحفظة</h2>
     ${balanceCard()}${topupCard()}
@@ -1184,7 +1330,7 @@ function walletView() {
       <div class="stat"><small>صافي ربحك</small><b>${money(gross - com)}</b></div></div>
     <h3>الرحلات</h3>
     ${list.length ? `<div class="hist">${list.slice(0, 30).map(x =>
-      `<div><span>${esc(x.destName || 'رحلة')}<br><small>${fmtDate(x)}</small></span><span style="text-align:end"><b>${money(x.fareNew)}</b><br><small>صافي ${money(x.fareNew - commOf(x))}</small></span></div>`).join('')}</div>`
+      `<div><span>${esc(x.destName || 'رحلة')}<br><small>${fmtDate(x)}</small></span><span style="text-align:end"><b>${money(fareOf(x))}</b><br><small>صافي ${money(fareOf(x) - commOf(x))}</small></span></div>`).join('')}</div>`
       : '<p class="hint">ما في رحلات بهالفترة.</p>'}
     ${S.payments.length ? `<h3>شحنات رصيدك</h3><div class="hist">${S.payments.slice(0, 10).map(p =>
       `<div><span>${fmtDate(p)}</span><b>${money(p.amountNew)}</b></div>`).join('')}</div>` : ''}
@@ -1204,23 +1350,25 @@ function driverView() {
   const avg = rs.length ? (sum(rs, x => x.rating) / rs.length).toFixed(1) : '—';
   const statsBox = `<div class="stats">
     <div class="stat"><small>رحلات اليوم</small><b>${dn.length}</b></div>
-    <div class="stat"><small>أرباح اليوم</small><b>${money(sum(dn, x => x.fareNew))}</b></div>
+    <div class="stat"><small>أرباح اليوم</small><b>${money(sum(dn, fareOf))}</b></div>
     <div class="stat"><small>تقييمك</small><b>${avg} ★</b></div></div>`;
   const mine = o && o.driverId === S.user.uid;
 
   if (mine && o.status === 'done')
-    return `${stepper('done')}<div class="status ok">انتهت الرحلة. الأجرة: <b>${money(o.fareNew)}</b></div>${tripCard(o.pickupName, o.destName)}
+    return `${stepper('done')}<div class="status ok">انتهت الرحلة. الأجرة: <b>${money(fareOf(o))}</b></div>${doneSummary(o)}${tripCard(o.pickupName, o.destName)}
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الراكب', o.customerPhone)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
+      ${person(o.customerName, 'الراكب', o.customerPhone)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
+      ${reportBlock(o)}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
     return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
-      ${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${errBox()}
+      ${odoDriverBox(o)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${errBox()}
+      ${reportBlock(o)}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
-    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
+    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${tripCard(o.pickupName, o.destName)}${noteBox(o)}${orderFare(o)}${errBox()}
       <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
       <button class="btn ghost" data-act="reject">رفض</button></div>`;
   if (S.driverPage === 'wallet') return walletView();
@@ -1244,7 +1392,7 @@ function driverStats(u) {
   const mine = S.adm.orders.filter(o => o.driverId === u.id && o.status === 'done');
   const paid = sum(S.adm.payments.filter(p => p.driverId === u.id), p => p.amountNew);
   const rs = mine.filter(o => o.rating);
-  return { trips: mine.length, earn: sum(mine, o => o.fareNew), owed: sum(mine, commOf) - paid, bal: paid - sum(mine, commOf),
+  return { trips: mine.length, earn: sum(mine, fareOf), owed: sum(mine, commOf) - paid, bal: paid - sum(mine, commOf),
            rating: rs.length ? (sum(rs, o => o.rating) / rs.length).toFixed(1) : '—' };
 }
 const kpi = (l, v, i = 0) => `<div class="kpi" style="animation-delay:${i * .05}s"><small>${l}</small><b>${v}</b></div>`;
@@ -1266,7 +1414,7 @@ function admHome() {
     <div class="cards" style="margin-top:6px">
       ${kpi('طلبات اليوم', orders.filter(x => new Date(ms(x)).toDateString() === today).length, 0)}
       ${kpi('رحلات مكتملة اليوم', doneToday.length, 1)}
-      ${kpi('إيراد اليوم', money(sum(doneToday, x => x.fareNew)), 2)}
+      ${kpi('إيراد اليوم', money(sum(doneToday, fareOf)), 2)}
       ${kpi('عمولة اليوم', money(sum(doneToday, commOf)), 3)}
       ${kpi('الكباتن المعتمدين', drivers.filter(u => u.approved && !u.disabled).length, 4)}
       ${kpi('الركاب', users.filter(u => u.role === 'customer').length, 5)}
@@ -1298,6 +1446,7 @@ function admDrivers() {
       <div class="kv">
         <div><span>المركبة</span><b>${motor ? VEHICLES.motor.label : VEHICLES.car.label}</b></div>
         ${motor ? '' : `<div><span>نوع السيارة</span><b>${esc(u.carModel)}</b></div><div><span>رقم اللوحة</span><b>${esc(u.plate)}</b></div>`}
+        <div><span>التوثيق</span><b>${u.verified ? '<span class="tag ok">موثق ✓</span>' : '<span class="tag warn">غير موثق</span>'}</b></div>
       </div>
       <div class="stats">
         <div class="stat"><small>رحلات</small><b>${st.trips}</b></div>
@@ -1306,21 +1455,79 @@ function admDrivers() {
       <div class="kv"><div><span>التقييم</span><b>${st.rating} ★</b></div></div>
       <div class="row">
         <button class="btn sm ${u.approved ? 'ghost' : 'go'}" data-a="approve" data-id="${u.id}">${u.approved ? 'إلغاء الاعتماد' : 'اعتماد'}</button>
+        <button class="btn sm ${u.verified ? 'ghost' : 'go'}" data-a="verify" data-id="${u.id}">${u.verified ? 'إلغاء التوثيق' : 'توثيق الكابتن'}</button>
         <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'إيقاف'}</button>
         <button class="btn sm ghost" data-a="payopen" data-id="${u.id}">شحن رصيد</button>
         <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a>
       </div>
+      <label>ملاحظة إدارية (ما بتظهر للكابتن)<textarea id="dnote-${u.id}" maxlength="300" placeholder="مثلاً: وثّقناه بالمكتب بتاريخ...">${esc(S.form['dnote-' + u.id] ?? u.adminNote ?? '')}</textarea></label>
+      <button class="btn sm ghost" data-a="notesave" data-id="${u.id}">حفظ الملاحظة</button>
       ${S.payFor === u.id ? `<div class="row"><input id="payamt" inputmode="numeric" placeholder="المبلغ بالليرة الجديدة" value="${esc(S.form.payamt || '')}">
         <button class="btn sm" style="flex:none" data-a="paysave" data-id="${u.id}">حفظ</button></div>` : ''}
     </div>`;
   }).join('');
 }
 
+function admUsers() {
+  const q = (S.form.usearch || '').trim().toLowerCase(), qd = q.replace(/[\s+-]/g, '');
+  const all = S.adm.users.filter(u => u.role !== 'admin');
+  const list = all.filter(u => !q || (u.name || '').toLowerCase().includes(q) || (qd && String(u.phone || '').replace(/[\s+-]/g, '').includes(qd))).slice(0, 60);
+  const ver = all.filter(u => u.phoneVerified).length;
+  return `<div class="panelc"><h3>المستخدمون (${all.length})</h3>
+      <p class="hint">أرقام مؤكَّدة: ${ver} من ${all.length}${S.config.requirePhoneVerify ? '' : ' · التأكيد الإلزامي مطفي حالياً'}</p>
+      <input id="usearch" placeholder="ابحث بالاسم أو رقم الهاتف" value="${esc(S.form.usearch || '')}"></div>` +
+    (list.map(u => `<div class="panelc">
+      <div class="drvtop"><div class="avatar">${initial(u.name)}</div><div><b>${esc(u.name)}</b><small dir="ltr">${esc(u.phone)}</small></div>
+        ${u.disabled ? '<span class="tag bad">محظور</span>' : `<span class="tag ${u.phoneVerified ? 'ok' : 'warn'}">${u.phoneVerified ? 'رقم مؤكَّد' : 'غير مؤكَّد'}</span>`}</div>
+      <div class="kv"><div><span>النوع</span><b>${u.role === 'driver' ? 'كابتن' : 'راكب'}</b></div></div>
+      <div class="row"><button class="btn sm ${u.phoneVerified ? 'ghost' : 'go'}" data-a="pverify" data-id="${u.id}">${u.phoneVerified ? 'إلغاء التأكيد' : 'تأكيد الرقم يدوياً'}</button>
+        <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'حظر الحساب'}</button>
+        <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a></div></div>`).join('') || '<div class="panelc"><p class="hint">ما في نتائج.</p></div>');
+}
+
+const waDigits = ph => (toE164(ph) || String(ph || '')).replace(/\D/g, '');
+function admReports() {
+  const users = Object.fromEntries(S.adm.users.map(u => [u.id, u])), orders = Object.fromEntries(S.adm.orders.map(o => [o.id, o]));
+  const list = [...S.adm.reports].sort((a, b) => (a.status === 'open' ? 0 : 1) - (b.status === 'open' ? 0 : 1) || ms(b) - ms(a)).slice(0, 80);
+  if (!list.length) return '<div class="panelc"><p class="hint">ما في بلاغات. الله يسلّم الجميع.</p></div>';
+  return list.map(r => {
+    const o = orders[r.orderId], active = o && ['searching', 'accepted', 'ontrip'].includes(o.status);
+    return `<div class="panelc"><div class="drvtop"><div class="avatar">${initial(r.reporterName)}</div>
+        <div><b>${esc(r.reporterName)}</b><small>${r.reporterRole === 'driver' ? 'كابتن' : 'راكب'} · <span dir="ltr">${esc(r.reporterPhone)}</span></small></div>
+        <span class="tag ${r.kind === 'emergency' ? 'bad' : 'warn'}">${r.kind === 'emergency' ? 'طارئ' : 'شكوى'}</span></div>
+      <p>${r.text ? esc(r.text) : '<span class="hint">بدون وصف</span>'}</p>
+      <div class="kv"><div><span>الوقت</span><b>${fmtDate(r)}</b></div>
+        ${o ? `<div><span>الرحلة</span><b>${esc(o.pickupName || '—')} ← ${esc(o.destName || '—')}</b></div><div><span>الراكب / الكابتن</span><b>${esc(o.customerName)} / ${esc(users[o.driverId]?.name || o.driverFirstName || '—')}</b></div>` : ''}
+        <div><span>الحالة</span><b>${r.status === 'open' ? 'مفتوح' : 'تمت المعالجة'}</b></div></div>
+      <div class="row"><a class="btn sm ghost" href="tel:${esc(r.reporterPhone)}">اتصال</a>
+        <a class="btn sm ghost" href="https://wa.me/${waDigits(r.reporterPhone)}" target="_blank" rel="noopener">واتساب</a>
+        ${active ? `<button class="btn sm danger" data-a="ocancel" data-id="${o.id}">إلغاء الرحلة</button>` : ''}
+        <button class="btn sm ${r.status === 'open' ? 'go' : 'ghost'}" data-a="rpstate" data-id="${r.id}">${r.status === 'open' ? 'تمت المعالجة' : 'إعادة فتح'}</button></div></div>`;
+  }).join('');
+}
+
+function exportOrdersCsv() {
+  const users = Object.fromEntries(S.adm.users.map(u => [u.id, u]));
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const head = ['رقم الطلب', 'التاريخ', 'الحالة', 'المركبة', 'الراكب', 'هاتف الراكب', 'الكابتن', 'هاتف الكابتن', 'من', 'إلى', 'المسافة المتوقعة كم', 'المسافة الفعلية كم', 'الأجرة التقديرية (ليرة جديدة)', 'الأجرة النهائية (ليرة جديدة)', 'الخصم', 'عمولة المنصة', 'كود الخصم', 'التقييم'];
+  const rows = [...S.adm.orders].sort((a, b) => ms(b) - ms(a)).map(o => {
+    const d = users[o.driverId] || {};
+    return [o.id, new Date(ms(o)).toISOString().replace('T', ' ').slice(0, 16), STATUS_AR[o.status] || o.status, VEHICLES[o.vehicleType]?.label || '', o.customerName, o.customerPhone,
+      d.name || o.driverFirstName || '', o.driverPhone || d.phone || '', o.pickupName, o.destName, Number(o.km || 0).toFixed(1), o.actualKm ?? '', o.fareNew || 0, fareOf(o), o.discountNew || 0,
+      o.status === 'done' ? commOf(o) : 0, o.promoCode || '', o.rating || ''].map(q).join(',');
+  });
+  const blob = new Blob(['\uFEFF' + [head.map(q).join(','), ...rows].join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'ala-yamin-orders-' + new Date().toISOString().slice(0, 10) + '.csv';
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast('تم تجهيز ملف الطلبات');
+}
+
 function admOrders() {
   const users = Object.fromEntries(S.adm.users.map(u => [u.id, u]));
   const list = [...S.adm.orders].sort((a, b) => ms(b) - ms(a)).slice(0, 40);
   if (!list.length) return '<div class="panelc"><p class="hint">ما في طلبات لسا.</p></div>';
-  return `<div class="panelc"><div class="tbl">
+  return `<div class="panelc"><button class="btn sm ghost" data-a="csv">تصدير الطلبات CSV</button></div><div class="panelc"><div class="tbl">
     <div class="r"><span>الوقت</span><span>الراكب / الكابتن</span><span>الحالة</span><span>الأجرة</span></div>
     ${list.map(o => {
       const d = users[o.driverId];
@@ -1328,7 +1535,7 @@ function admOrders() {
       return `<div class="r"><span>${fmtDate(o)}<small>${VEHICLES[o.vehicleType]?.label || ''}</small></span>
         <span>${esc(o.customerName)}<small>${d ? esc(d.name) : '—'}</small></span>
         <span><span class="tag ${tg}">${STATUS_AR[o.status] || o.status}</span></span>
-        <span><b>${money(o.fareNew || 0)}</b>${o.promoCode ? `<small>${esc(o.promoCode)}</small>` : ''}</span></div>`;
+        <span><b>${money(fareOf(o))}</b>${o.promoCode ? `<small>${esc(o.promoCode)}</small>` : ''}${['searching', 'accepted', 'ontrip'].includes(o.status) ? `<button class="btn sm danger" data-a="ocancel" data-id="${o.id}">إلغاء</button>` : ''}</span></div>`;
     }).join('')}</div></div>`;
 }
 
@@ -1358,9 +1565,14 @@ function admSettings() {
   const f = S.form;
   return `<div class="panelc"><h3>إعدادات المنصة</h3>
       <label>سعر الكيلومتر للسيارة (${unitName()}) <input id="carkm" inputmode="numeric" value="${esc(f.carkm ?? shownRate('car'))}"></label>
-      <label>سعر الكيلومتر للدراجة النارية (${unitName()}) <input id="motorkm" inputmode="numeric" value="${esc(f.motorkm ?? shownRate('motor'))}"></label>
+      <label>سعر الكيلومتر للميتور (${unitName()}) <input id="motorkm" inputmode="numeric" value="${esc(f.motorkm ?? shownRate('motor'))}"></label>
       <p class="hint" style="margin-top:-4px">الأسعار بالوحدة المختارة فوق (جديدة أو قديمة). بتطبّق فوراً على الطلبات الجديدة عند كل الركاب، والرحلات الجارية ما بتتأثر.</p>
+      <label>الحد الأدنى للأجرة (${unitName()}) <input id="minfare" inputmode="numeric" value="${esc(f.minfare ?? Math.round(minFareOf() * (S.currency === 'old' ? 100 : 1)))}"></label>
+      <p class="hint" style="margin-top:-4px">أي مشوار أجرته أقل من هالمبلغ بتصير بهالمبلغ. اكتب 0 لإلغاء الحد الأدنى.</p>
       <label>نسبة عمولة المنصة % من كل رحلة <input id="commission" inputmode="decimal" value="${esc(f.commission ?? S.config.commissionPct)}"></label>
+      <label class="chkrow"><input type="checkbox" id="verifyreq" ${(f.verifyreq ?? S.config.requirePhoneVerify) ? 'checked' : ''}>إلزام الجميع بتأكيد رقم الهاتف عبر تيليغرام</label>
+      <label>اسم بوت تيليغرام (بدون @) <input id="tgbot" dir="ltr" autocomplete="off" placeholder="AlaYaminBot" value="${esc(f.tgbot ?? S.config.tgBot ?? '')}"></label>
+      <p class="hint" style="margin-top:-4px">فعّلها بعد ما تشغّل البوت (شوف ملف تعليمات البوت). أي مستخدم ما أكّد رقمه بيطلع له شاشة التأكيد، وبتقدر تأكّد رقم أي شخص يدوياً من تبويب «المستخدمون».</p>
       <label>رقم سيرياتيل كاش لاستلام الشحن <input id="topup" inputmode="tel" dir="ltr" value="${esc(f.topup ?? S.config.topupNumber ?? '')}"></label>
       <label>نص العرض (بيظهر للركاب، اتركه فاضي لإخفائه) <textarea id="offer">${esc(f.offer ?? S.config.offerText)}</textarea></label>
       <button class="btn" data-a="savecfg">حفظ الإعدادات</button>
@@ -1369,15 +1581,16 @@ function admSettings() {
 }
 
 function adminHtml() {
-  const tabs = [['home', 'نظرة عامة'], ['drivers', 'الكباتن'], ['orders', 'الطلبات'], ['promos', 'العروض'], ['settings', 'الإعدادات']];
+  const tabs = [['home', 'نظرة عامة'], ['drivers', 'الكباتن'], ['users', 'المستخدمون'], ['orders', 'الطلبات'], ['reports', 'البلاغات'], ['promos', 'العروض'], ['settings', 'الإعدادات']];
   const pending = S.adm.users.filter(u => u.role === 'driver' && !u.approved).length + S.adm.topups.filter(t => t.status === 'pending').length;
-  const body = { home: admHome, drivers: admDrivers, orders: admOrders, promos: admPromos, settings: admSettings }[S.adminTab]();
+  const openRep = S.adm.reports.filter(r => r.status === 'open').length;
+  const body = { home: admHome, drivers: admDrivers, users: admUsers, orders: admOrders, reports: admReports, promos: admPromos, settings: admSettings }[S.adminTab]();
   return `<div class="admhead"><div class="brand">${logo(30)}لوحة الإدارة</div>
       <div class="row" style="flex:none;gap:8px;align-items:center">
         <div class="seg"><button data-a="cur" data-id="new" aria-pressed="${S.currency === 'new'}">جديدة</button><button data-a="cur" data-id="old" aria-pressed="${S.currency === 'old'}">قديمة</button></div>
         <button class="out" data-a="logout">خروج</button></div></div>
     <div class="adm"><div class="tabs2" role="tablist">${tabs.map(([k, l]) =>
-      `<button data-a="tab" data-id="${k}" aria-pressed="${S.adminTab === k}">${l}${k === 'drivers' && pending ? `<b>${pending}</b>` : ''}</button>`).join('')}</div>
+      `<button data-a="tab" data-id="${k}" aria-pressed="${S.adminTab === k}">${l}${k === 'drivers' && pending ? `<b>${pending}</b>` : ''}${k === 'reports' && openRep ? `<b>${openRep}</b>` : ''}</button>`).join('')}</div>
     ${body}</div>`;
 }
 
@@ -1386,7 +1599,16 @@ const adminActions = {
   cur: id => setCurrency(id),
   logout: () => logoutNow(),
   approve: id => act(() => updateDoc(doc(db, 'users', id), { approved: !S.adm.users.find(u => u.id === id)?.approved })),
+  pverify: id => act(() => updateDoc(doc(db, 'users', id), { phoneVerified: !S.adm.users.find(u => u.id === id)?.phoneVerified })),
   suspend: id => act(() => updateDoc(doc(db, 'users', id), { disabled: !S.adm.users.find(u => u.id === id)?.disabled })),
+  verify: id => act(() => updateDoc(doc(db, 'users', id), { verified: !S.adm.users.find(u => u.id === id)?.verified })),
+  notesave: id => act(async () => {
+    const u = S.adm.users.find(x => x.id === id), v = String(S.form['dnote-' + id] ?? u?.adminNote ?? '').trim().slice(0, 300);
+    await updateDoc(doc(db, 'users', id), { adminNote: v }); S.form['dnote-' + id] = undefined; toast('انحفظت الملاحظة');
+  }),
+  ocancel: id => { if (confirm('إلغاء هالرحلة؟ ما بيرجع.')) act(() => updateDoc(doc(db, 'orders', id), { status: 'cancelled', cancelledBy: 'admin' })); },
+  rpstate: id => act(() => updateDoc(doc(db, 'reports', id), { status: S.adm.reports.find(r => r.id === id)?.status === 'open' ? 'closed' : 'open', handledAt: Date.now() })),
+  csv: () => exportOrdersCsv(),
   payopen: id => { S.payFor = S.payFor === id ? null : id; render(); },
   paysave: id => act(async () => {
     const amt = Math.round(num(S.form.payamt));
@@ -1427,12 +1649,16 @@ const adminActions = {
     const rate = (id, type) => {
       const raw = S.form[id];
       const v = raw === undefined ? perKmOf(type) : Math.round(num(raw) / mul * 100) / 100;
-      if (!(v >= 1 && v <= 100000)) throw new Error('msg:اكتب سعر كيلومتر مزبوط (' + (type === 'car' ? 'للسيارة' : 'للدراجة') + ').');
+      if (!(v >= 1 && v <= 100000)) throw new Error('msg:اكتب سعر كيلومتر مزبوط (' + (type === 'car' ? 'للسيارة' : 'للميتور') + ').');
       return v;
     };
     const carPerKm = rate('carkm', 'car'), motorPerKm = rate('motorkm', 'motor');
-    await setDoc(doc(db, 'config', 'app'), { commissionPct: pct, carPerKm, motorPerKm, offerText: (S.form.offer ?? S.config.offerText ?? '').trim(), topupNumber: (S.form.topup ?? S.config.topupNumber ?? '').trim() }, { merge: true });
-    S.form.commission = S.form.offer = S.form.topup = S.form.carkm = S.form.motorkm = undefined; toast('تم حفظ الإعدادات');
+    const minRaw = S.form.minfare, minFareNew = minRaw === undefined ? minFareOf() : Math.round(num(minRaw) / mul * 100) / 100;
+    if (!(minFareNew >= 0 && minFareNew <= 1000000)) throw new Error('msg:اكتب حد أدنى مزبوط (أو 0).');
+    const reqV = !!(S.form.verifyreq ?? S.config.requirePhoneVerify), bot = String(S.form.tgbot ?? S.config.tgBot ?? '').trim().replace(/^@/, '');
+    if (reqV && !/^[A-Za-z0-9_]{5,32}$/.test(bot)) throw new Error('msg:اكتب اسم بوت تيليغرام مزبوط (حروف إنجليزية وأرقام).');
+    await setDoc(doc(db, 'config', 'app'), { requirePhoneVerify: reqV, tgBot: bot, commissionPct: pct, carPerKm, motorPerKm, minFareNew, offerText: (S.form.offer ?? S.config.offerText ?? '').trim(), topupNumber: (S.form.topup ?? S.config.topupNumber ?? '').trim() }, { merge: true });
+    S.form.commission = S.form.offer = S.form.topup = S.form.carkm = S.form.motorkm = S.form.minfare = S.form.verifyreq = S.form.tgbot = undefined; toast('تم حفظ الإعدادات');
   })
 };
 
@@ -1440,7 +1666,11 @@ $('#admin').addEventListener('click', e => {
   const b = e.target.closest('[data-a]'); if (!b) return;
   const fn = adminActions[b.dataset.a]; if (fn) fn(b.dataset.id, b);
 });
-$('#admin').addEventListener('input', e => { if (e.target.id) S.form[e.target.id] = e.target.value; });
+$('#admin').addEventListener('input', e => {
+  if (!e.target.id) return;
+  S.form[e.target.id] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+  if (e.target.id === 'usearch') { const pos = e.target.selectionStart; render(); const el = $('#usearch'); if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (x) {} } }
+});
 
 /* ---------- الرسم ---------- */
 function swapHtml(el, html) {
@@ -1543,6 +1773,7 @@ function bindPanel(p) {
   p.querySelectorAll('[data-payment]').forEach(b => b.onclick = () => { if (b.dataset.payment === 'cash') { S.paymentMethod = 'cash'; render(); } });
   p.querySelectorAll('[data-res]').forEach(b => b.onclick = () => actions.res(Number(b.dataset.res)));
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
+  p.querySelectorAll('[data-fav]').forEach(b => b.onclick = () => favTap(b.dataset.fav));
   p.querySelectorAll('[data-range]').forEach(b => b.onclick = () => { S.walletRange = b.dataset.range; render(); });
   const q = p.querySelector('#q'); if (q) q.oninput = () => onSearchInput(q.value);
   p.querySelectorAll('[data-f]').forEach(i => i.oninput = () => { S.form[i.dataset.f] = i.value; });
@@ -1576,6 +1807,9 @@ function render() {
   const inApp = !!S.profile && !S.booting;
   const isAdm = inApp && S.profile.role === 'admin';
   $('#auth').hidden = inApp || S.booting;
+  const needVerify = inApp && !isAdm && S.config.requirePhoneVerify === true && S.profile.phoneVerified !== true;
+  $('#verify').hidden = !needVerify;
+  if (needVerify) { closeDrawer(); renderVerify(); }
   $('#admin').hidden = !isAdm;
   $('#topbar').hidden = !inApp || isAdm;
   $('#sheet').hidden = !inApp || isAdm;
@@ -1612,7 +1846,65 @@ async function logoutNow() {
   await signOut(auth); render();
 }
 
-function setCurrency(c) { S.currency = c === 'old' ? 'old' : 'new'; PREF.set('cur', S.currency); S.form.carkm = S.form.motorkm = undefined; render(); }
+/* =====================================================================
+   تأكيد رقم الهاتف عبر بوت تيليغرام
+   ===================================================================== */
+const TG_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 3 2 10.8l6.4 2.5L11 21l3.4-4.6 5 3.6z" fill="#fff"/></svg>';
+function verifyBodyHtml() {
+  const p = S.profile, bot = (S.config.tgBot || '').trim();
+  const wa = waLink(`مرحباً، بدي أأكّد رقمي بدون تيليغرام.\nالاسم: ${p.name}\nالرقم: ${p.phone}`);
+  const phoneRow = S.verifyEdit
+    ? `<div class="vedit"><label>رقم هاتفك<span class="ifield"><svg class="lead" viewBox="0 0 24 24" aria-hidden="true">${AP.phone}</svg><input id="vph" inputmode="tel" dir="ltr" maxlength="16" value="${esc(S.vph)}" placeholder="09xx xxx xxx"></span></label>
+        <div class="row"><button class="btn sm" data-v="savephone">حفظ الرقم</button><button class="btn sm ghost" data-v="edit">إلغاء</button></div></div>`
+    : `<div class="vphone"><span>رقمك</span><b dir="ltr">${esc(p.phone)}</b><button type="button" class="btn link" data-v="edit">غيّر الرقم</button></div>`;
+  return `<h2>أكّد رقم هاتفك</h2>
+    <p class="hint">حتى نحمي الركاب والكباتن من الأرقام المزيفة. بياخد أقل من دقيقة.</p>
+    ${phoneRow}
+    <ol class="vsteps"><li>اضغط الزر تحت ليفتح تيليغرام.</li><li>اضغط <b>START</b> ثم <b>شارك رقمي</b>.</li><li>ارجع لهون، وبيتأكد رقمك لحاله.</li></ol>
+    ${S.verifyWaiting ? '<div class="vwait" role="status"><i></i>ننتظر تأكيد تيليغرام…</div>' : ''}
+    ${S.verifyErr ? `<div class="status err" role="alert">${esc(S.verifyErr)}</div>` : ''}
+    <button class="btn a2-cta" data-v="open" ${bot ? '' : 'disabled'}>${S.verifyWaiting ? 'افتح تيليغرام من جديد' : 'افتح تيليغرام وأكّد رقمي'}<svg viewBox="0 0 24 24" aria-hidden="true">${AP.arrow}</svg></button>
+    ${bot ? '' : '<p class="hint">خدمة التأكيد لسا مو جاهزة. تواصل مع الدعم.</p>'}
+    <a class="btn ghost" href="${wa}" target="_blank" rel="noopener">ما عندي تيليغرام؟ تواصل مع الدعم</a>
+    <button type="button" class="btn link" data-v="logout">تسجيل الخروج</button>`;
+}
+function renderVerify() {
+  const v = $('#verify');
+  if (!v.firstElementChild) {
+    v.innerHTML = `<div class="a2 gate"><div class="a2-hero">${a2Scene()}<div class="a2-brand"><div class="tg-ic">${TG_ICON}</div><p class="a2-tag">خطوة أخيرة وبتخلص</p></div></div><div class="a2-sheet"><div class="a2-body enter" id="vbody"></div></div></div>`;
+  }
+  const body = $('#vbody'), fo = document.activeElement && body.contains(document.activeElement) ? document.activeElement : null;
+  if (fo && fo.id === 'vph' && !S.verifyErr) return;           // لا نعيد الرسم وهو عم يكتب
+  body.innerHTML = verifyBodyHtml();
+  if (fo && fo.id === 'vph') { const el = $('#vph'); if (el) el.focus(); }
+}
+const verifyActions = {
+  open: () => {
+    const bot = (S.config.tgBot || '').trim();
+    if (!bot) { S.verifyErr = 'خدمة التأكيد لسا مو جاهزة. تواصل مع الدعم على واتساب ' + SUPPORT.display + '.'; renderVerify(); return; }
+    const token = newToken(), url = `https://t.me/${bot}?start=${token}`;
+    const w = window.open(url, '_blank');
+    if (w) w.opener = null; else location.href = url;
+    S.verifyErr = ''; S.verifyWaiting = true; renderVerify();
+    setDoc(doc(db, 'phoneVerifs', S.user.uid), { token, createdAt: serverTimestamp() }).catch(() => {
+      S.verifyWaiting = false; S.verifyErr = 'ما قدرنا نجهّز رابط التأكيد. جرّب تاني.'; renderVerify();
+    });
+  },
+  edit: () => { S.verifyEdit = !S.verifyEdit; S.verifyErr = ''; S.vph = S.profile.phone || ''; renderVerify(); },
+  savephone: async () => {
+    const e = toE164(S.vph);
+    if (!e) { S.verifyErr = 'رقم الهاتف مو مزبوط. اكتبه بصيغة 09xxxxxxxx أو مع رمز الدولة.'; renderVerify(); return; }
+    try { await updateDoc(doc(db, 'users', S.user.uid), { phone: e }); S.profile.phone = e; S.verifyEdit = false; S.verifyErr = ''; toast('تم تحديث رقمك'); }
+    catch (err) { S.verifyErr = 'ما زبطت معنا، جرّب تاني.'; }
+    renderVerify();
+  },
+  logout: () => logoutNow()
+};
+$('#verify').addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) verifyActions[b.dataset.v]?.(); });
+$('#verify').addEventListener('input', e => { if (e.target.id === 'vph') S.vph = e.target.value; });
+
+
+function setCurrency(c) { S.currency = c === 'old' ? 'old' : 'new'; PREF.set('cur', S.currency); S.form.carkm = S.form.motorkm = S.form.minfare = undefined; render(); }
 
 /* =====================================================================
    القائمة الجانبية
@@ -1635,7 +1927,8 @@ const DP = {
   chev: '<path d="M15 6l-6 6 6 6"/>',
   back: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   close: '<path d="M6 6l12 12M18 6L6 18"/>',
-  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>'
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'
 };
 let drawerOpen = false, drawerView = 'menu', drawerTouchX = null;
 
@@ -1666,6 +1959,7 @@ function drawerMenuHtml() {
     <div class="dr-scroll">
       <div class="dr-sec">القائمة</div>
       ${item(DP.home, 'الخريطة', 'data-m="home"')}
+      ${item(DP.clock, 'رحلاتي', 'data-m="trips"', chev)}
       ${drv ? item(DP.wallet, 'شحن الرصيد', 'data-m="wallet"', bal !== null ? `<span class="dr-pill ${bal > 0 ? 'ok' : ''}"><bdi>${money(bal)}</bdi></span>` : chev, 'hl') : ''}
       <div class="dr-sec">على زوقك</div>
       ${opt(DP.moon, 'المظهر', seg('theme', themeNow(), [['auto', 'تلقائي'], ['light', 'فاتح'], ['dark', 'داكن']]))}
@@ -1703,6 +1997,19 @@ function drawerAboutHtml() {
     <div class="dr-foot"><small>على يمين · الإصدار ${APP_VERSION}</small></div>`;
 }
 
+function drawerTripsHtml() {
+  const drv = S.profile.role === 'driver';
+  const list = [...S.orders].filter(o => !drv || o.status === 'done').sort((a, b) => ms(b) - ms(a)).slice(0, 40);
+  const tg = st => st === 'done' ? 'ok' : st === 'cancelled' ? 'bad' : 'warn';
+  const rows = list.map(o => `<div class="tr"><div><b>${esc(o.pickupName || 'نقطة على الخريطة')} ← ${esc(o.destName || 'نقطة على الخريطة')}</b>
+      <small>${fmtDate(o)} · ${esc(drv ? o.customerName : (o.driverFirstName || 'بدون كابتن'))}</small></div>
+      <div class="trr"><b>${money(fareOf(o))}</b><span class="tag ${tg(o.status)}">${STATUS_AR[o.status] || o.status}</span></div></div>`).join('');
+  return `<div class="dr-head dr-head-sm">
+      <button class="dr-close dr-back" type="button" data-m="back" aria-label="رجوع">${dI(DP.back)}</button>
+      <div class="dr-title">رحلاتي</div><i class="dr-strip" aria-hidden="true"></i></div>
+    <div class="dr-scroll"><div class="trips">${rows || '<p class="hint" style="text-align:center;padding:30px 10px">ما في رحلات لسا. أول مشوار بيظهر هون.</p>'}</div></div>`;
+}
+
 function renderDrawer(still) {
   const d = $('#drawer');
   if (!S.profile) { d.innerHTML = ''; return; }
@@ -1710,7 +2017,7 @@ function renderDrawer(still) {
   const fo = document.activeElement && d.contains(document.activeElement) ? document.activeElement : null;
   const key = fo && fo.dataset.m ? fo.dataset.m + '|' + (fo.dataset.v || '') : '';
   d.classList.toggle('still', !!still);
-  d.innerHTML = drawerView === 'about' ? drawerAboutHtml() : drawerMenuHtml();
+  d.innerHTML = drawerView === 'about' ? drawerAboutHtml() : drawerView === 'trips' ? drawerTripsHtml() : drawerMenuHtml();
   const sc2 = d.querySelector('.dr-scroll'); if (sc2) sc2.scrollTop = top;
   if (key) { const [m, v] = key.split('|'); d.querySelector(`[data-m="${m}"]${v ? `[data-v="${v}"]` : ''}`)?.focus({ preventScroll: true }); }
 }
@@ -1747,6 +2054,7 @@ const drawerActions = {
   close: () => closeDrawer(),
   home: () => { S.driverPage = 'home'; closeDrawer(); render(); },
   wallet: () => { S.driverPage = 'wallet'; sheetCollapsed = false; updateSheetToggle(); lastBottom = -1; closeDrawer(); render(); },
+  trips: () => { drawerView = 'trips'; renderDrawer(false); $('#drawer .dr-back')?.focus({ preventScroll: true }); },
   about: () => { drawerView = 'about'; renderDrawer(false); $('#drawer .dr-back')?.focus({ preventScroll: true }); },
   back: () => { drawerView = 'menu'; renderDrawer(false); $('#drawer .dr-close')?.focus({ preventScroll: true }); },
   theme: v => { PREF.set('theme', v); applyTheme(v); renderDrawer(true); },
