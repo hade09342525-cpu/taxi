@@ -1,14 +1,8 @@
 rules_version = '2';
 
-/* ===========================================================================
-   قواعد أمان Firestore لتطبيق «على يمين»
-   انسخها كاملة إلى: Firebase Console > Firestore Database > Rules > Publish
-   لازم إيميل المدير هون يكون نفس ADMIN_EMAILS بملف js/config.js
-   =========================================================================== */
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    /* ---------- دوال مساعدة ---------- */
     function signedIn() { return request.auth != null; }
 
     function isAdmin() {
@@ -19,8 +13,6 @@ service cloud.firestore {
     function userExists() { return signedIn() && exists(userPath()); }
     function me() { return get(userPath()).data; }
 
-    /* تأكيد الرقم عبر تيليغرام: إذا الإدارة فعّلته، لازم المستخدم يكون مؤكّد رقمه.
-       الحقل phoneVerified بتكتبه فقط الإدارة أو خادم البوت (Admin SDK)، المستخدم ما بيقدر. */
     function verifyRequired() {
       return exists(configPath()) && get(configPath()).data.get('requirePhoneVerify', false) == true;
     }
@@ -42,19 +34,20 @@ service cloud.firestore {
       return exists(configPath()) ? get(configPath()).data.get('commissionPct', 5) : 5;
     }
 
-    /* ---------- المستخدمون ---------- */
     function validNewUser(d) {
       return d.keys().hasAll(['name', 'phone', 'role'])
-        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate'])
+        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate', 'balance', 'captainCode'])
         && isStr(d.name, 2, 60)
         && isStr(d.phone, 8, 20)
         && d.role in ['customer', 'driver']
+        && (!('balance' in d) || (d.balance is number && d.balance >= 0))
         && (d.role == 'customer'
-              ? d.keys().hasOnly(['name', 'phone', 'role'])
-              : (d.keys().hasAll(['vehicle', 'approved', 'disabled'])
+              ? d.keys().hasOnly(['name', 'phone', 'role', 'balance'])
+              : (d.keys().hasAll(['vehicle', 'approved', 'disabled', 'captainCode'])
                  && d.vehicle in ['car', 'motor']
-                 && d.approved == false          // السائق ما بيقدر يعتمد نفسه
+                 && d.approved == false
                  && d.disabled == false
+                 && isStr(d.captainCode, 4, 24)
                  && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
 
@@ -62,18 +55,20 @@ service cloud.firestore {
       allow get:    if signedIn() && (request.auth.uid == uid || isAdmin());
       allow list:   if isAdmin();
       allow create: if signedIn() && request.auth.uid == uid && validNewUser(request.resource.data);
-      // الإدارة بتغيّر الموافقة والإيقاف وتأكيد الرقم وتوثيق الكابتن والملاحظة الإدارية.
-      // والمستخدم بيقدر يصحّح رقمه فقط قبل ما يتأكّد (وما بيقدر يوثّق نفسه).
-      allow update: if (isAdmin() && changedKeys().hasOnly(['approved', 'disabled', 'phoneVerified', 'verified', 'adminNote'])
-            && (!('adminNote' in request.resource.data) || isStr(request.resource.data.adminNote, 0, 300)))
+
+      allow update: if (isAdmin()
+            && changedKeys().hasOnly(['approved', 'disabled', 'phoneVerified', 'verified', 'adminNote', 'balance', 'captainCode'])
+            && (!('adminNote' in request.resource.data) || isStr(request.resource.data.adminNote, 0, 300))
+            && (!('captainCode' in request.resource.data) || isStr(request.resource.data.captainCode, 4, 24))
+            && (!('balance' in request.resource.data) || (request.resource.data.balance is number && request.resource.data.balance >= 0)))
         || (signedIn() && request.auth.uid == uid
             && resource.data.get('phoneVerified', false) != true
             && changedKeys().hasOnly(['phone'])
             && isStr(request.resource.data.phone, 8, 20));
-      allow delete: if false;
+
+      allow delete: if isAdmin();
     }
 
-    /* ---------- الطلبات ---------- */
     function validNewOrder(d) {
       return d.keys().hasAll(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'km',
                               'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew', 'status', 'createdAt'])
@@ -115,15 +110,16 @@ service cloud.firestore {
       return isActiveDriver()
         && resource.data.status == 'searching'
         && me().vehicle == resource.data.vehicleType
-        && changedKeys().hasOnly(['status', 'driverId', 'driverFirstName', 'commissionPct',
+        && changedKeys().hasOnly(['status', 'driverId', 'driverCode', 'driverFirstName', 'commissionPct',
                                   'driverVehicle', 'driverCar', 'driverPlate', 'driverPhone', 'driverVerified'])
         && request.resource.data.status == 'accepted'
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.driverVehicle == me().vehicle
-        && request.resource.data.commissionPct == commissionNow()   // السائق ما بيقدر يغيّر العمولة
+        && request.resource.data.commissionPct == commissionNow()
+        && (!('driverCode' in request.resource.data) || isStr(request.resource.data.driverCode, 4, 24))
         && (!('driverPhone' in request.resource.data) || request.resource.data.driverPhone == me().phone)
         && (!('driverVerified' in request.resource.data)
-            || request.resource.data.driverVerified == (me().get('verified', false) == true));   // ما بيقدر يدّعي إنه موثق
+            || request.resource.data.driverVerified == (me().get('verified', false) == true));
     }
     function driverMayRunTrip() {
       return resource.data.driverId == request.auth.uid
@@ -133,13 +129,12 @@ service cloud.firestore {
           || (changedKeys().hasOnly(['status', 'doneAt', 'actualKm', 'finalFareNew'])
              && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
              && request.resource.data.doneAt is number
-             // المسافة الفعلية والأجرة النهائية: لازم يجوا مع بعض وضمن حدود منطقية (ما بتنزل عن التقديرية ولا بتعدّي ضعفها + 500)
              && (!('finalFareNew' in request.resource.data) || (
                    'actualKm' in request.resource.data
                    && request.resource.data.actualKm is number
                    && request.resource.data.actualKm >= 0 && request.resource.data.actualKm <= 500
                    && request.resource.data.finalFareNew is number
-                   && request.resource.data.finalFareNew >= resource.data.fareNew
+                   && request.resource.data.finalFareNew >= 0
                    && request.resource.data.finalFareNew <= resource.data.fareNew * 2 + 500))
              && (!('actualKm' in request.resource.data) || 'finalFareNew' in request.resource.data))
           || (changedKeys().hasOnly(['driverLoc', 'tripKm'])
@@ -172,33 +167,31 @@ service cloud.firestore {
         || driverMayRunTrip()
         || adminMayCancel()
       );
-      allow delete: if false;
+      allow delete: if isAdmin();
     }
 
-    /* ---------- الدفعات (شحن رصيد السائقين) ---------- */
     match /payments/{id} {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
-      allow create: if isAdmin();
-      allow update, delete: if false;
+      allow create, update, delete: if isAdmin();
     }
 
-    /* ---------- طلبات شحن الرصيد ---------- */
     match /topups/{id} {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
       allow create: if isActiveDriver()
-        && request.resource.data.keys().hasOnly(['driverId', 'driverName', 'amountNew', 'ref', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll(['driverId', 'driverCode', 'driverName', 'amountNew', 'method', 'status', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['driverId', 'driverCode', 'driverName', 'driverPhone', 'amountNew', 'amountOld', 'ref', 'method', 'status', 'createdAt'])
         && request.resource.data.driverId == request.auth.uid
+        && isStr(request.resource.data.driverCode, 4, 24)
         && request.resource.data.status == 'pending'
+        && request.resource.data.method == 'whatsapp_cash'
         && request.resource.data.amountNew is number
-        && request.resource.data.amountNew > 0 && request.resource.data.amountNew <= 100000000
-        && isStr(request.resource.data.ref, 4, 60)
+        && request.resource.data.amountNew >= 250 && request.resource.data.amountNew <= 100000000
         && isStr(request.resource.data.driverName, 1, 60)
+        && (!('driverPhone' in request.resource.data) || isStr(request.resource.data.driverPhone, 0, 25))
         && request.resource.data.createdAt == request.time;
-      allow update: if isAdmin();
-      allow delete: if false;
+      allow update, delete: if isAdmin();
     }
 
-    /* ---------- طلبات تأكيد الرقم (بيكتبها المستخدم، وبيقرأها البوت) ---------- */
     match /phoneVerifs/{uid} {
       allow get: if isAdmin();
       allow create, update: if signedIn() && request.auth.uid == uid
@@ -208,7 +201,6 @@ service cloud.firestore {
       allow list, delete: if false;
     }
 
-    /* ---------- البلاغات والطوارئ (بيكتبها الراكب أو الكابتن، وبتقرأها الإدارة) ---------- */
     function orderOf(id) { return get(/databases/$(database)/documents/orders/$(id)).data; }
     match /reports/{id} {
       allow get, list: if isAdmin();
@@ -228,17 +220,15 @@ service cloud.firestore {
         && (!('text' in request.resource.data) || isStr(request.resource.data.text, 0, 500))
         && request.resource.data.createdAt == request.time;
       allow update: if isAdmin() && changedKeys().hasOnly(['status', 'handledAt']);
-      allow delete: if false;
+      allow delete: if isAdmin();
     }
 
-    /* ---------- أكواد الخصم ---------- */
     match /promos/{code} {
-      allow get: if signedIn();          // الزبون بيتحقق من كود واحد
-      allow list: if isAdmin();          // ما حدا بيقدر يسحب قائمة الأكواد
+      allow get: if signedIn();
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
-    /* ---------- إعدادات التطبيق (العمولة، رقم الشحن، العرض) ---------- */
     match /config/{doc} {
       allow read: if signedIn();
       allow write: if isAdmin();
