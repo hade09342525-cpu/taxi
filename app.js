@@ -4,7 +4,7 @@ import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, se
 import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, collection, query, where, onSnapshot, updateDoc, runTransaction, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
-import { firebaseConfig, ADMIN_EMAILS, SUPPORT } from './config.js';
+import { firebaseConfig, ADMIN_EMAILS, SUPPORT, PAYMENT_RULES } from './config.js';
 
 const configured = !firebaseConfig.apiKey.startsWith("YOUR");
 let auth, db;
@@ -14,6 +14,16 @@ if (configured) {
   db = getFirestore(app);
 }
 const isAdminEmail = e => ADMIN_EMAILS.some(a => a.toLowerCase() === (e || '').toLowerCase());
+/* ---------- الشحن: كود الكابتن + دوام الشحن ---------- */
+/* الكود بيطلع من معرّف الحساب نفسه (فريد عملياً، وما بيحتاج كتابة مسبقة بالقاعدة) */
+const captainCodeFor = uid => 'CAP-' + String(uid || '').replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase().padStart(6, 'X');
+function inTopupShift(now = new Date()) {
+  let h;
+  try { h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: PAYMENT_RULES.timeZone, hour: '2-digit', hourCycle: 'h23' }).format(now)); }
+  catch (e) { h = (now.getUTCHours() + 3) % 24; }     // دمشق UTC+3 ثابتة
+  return h >= PAYMENT_RULES.shiftStartHour && h < PAYMENT_RULES.shiftEndHour;
+}
+const shiftText = ok => ok ? 'دوام الشحن شغّال الآن (8 ص – 12 ليلاً بتوقيت دمشق)' : 'خارج دوام الشحن. الطلبات من 8 صباحاً لـ 12 ليلاً بتوقيت دمشق.';
 const waLink = text => `https://wa.me/${SUPPORT.whatsapp}?text=${encodeURIComponent(text || '')}`;
 
 /* ---------- التسعير ---------- */
@@ -54,7 +64,7 @@ const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
 /* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '2.0.0';
 const PREF = {
   get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
@@ -68,7 +78,7 @@ applyTheme(PREF.get('theme', 'auto'));
 
 const S = {
   booting: true, currency: PREF.get('cur', 'new') === 'old' ? 'old' : 'new', user: null, profile: null, signingUp: false,
-  authMode: 'login', authRole: 'customer', authVehicle: 'car', authStep: 0, authForm: {}, vehicle: 'car', err: '', showPw: false,
+  tpMethod: 'syriatel', topupWa: '', authMode: 'login', authRole: 'customer', authVehicle: 'car', authStep: 0, authForm: {}, vehicle: 'car', err: '', showPw: false,
   pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, routeSteps: [], centerName: '', paymentMethod: 'cash',
   nav: { enabled: false, route: [], steps: [], stepIndex: 0, lastRouteAt: 0, lastOrigin: null, lastTargetStatus: null, currentLoc: null, summary: '', instruction: 'اضغط بدء الملاحة لتفعيل التوجيه الصوتي.' },
   q: '', results: [], shownFare: undefined,
@@ -85,7 +95,7 @@ let tripMeters = 0, tripLast = null, tripOrderId = null, tripWeak = false, lastT
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = n => (S.currency === 'new' ? n : n * 100).toLocaleString('en-US') + ' ل.س';
+const money = n => { const v = Number(n) || 0; return (S.currency === 'new' ? v : v * 100).toLocaleString('en-US') + ' ل.س'; };
 const ms = o => o.createdAt?.toMillis?.() ?? Date.now();
 const latest = list => [...list].sort((a, b) => ms(b) - ms(a))[0] || null;
 const wide = () => innerWidth >= 820;
@@ -741,6 +751,10 @@ const authMsg = c => ({
 function finishLogin(user, data) {
   S.user = user; S.profile = { ...data };
   if (isAdminEmail(user.email)) S.profile.role = 'admin';
+  if (S.profile.role === 'driver' && !S.profile.captainCode) {
+    const code = captainCodeFor(user.uid);
+    updateDoc(doc(db, 'users', user.uid), { captainCode: code }).then(() => { if (S.profile) { S.profile.captainCode = code; render(); } }).catch(() => {});
+  }
   startListeners();
 }
 
@@ -803,6 +817,7 @@ async function submitAuth() {
       }
       S.signingUp = true; S.busy = true; render();
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      if (isDriver) profile.captainCode = captainCodeFor(cred.user.uid);
       await setDoc(doc(db, 'users', cred.user.uid), profile);
       S.signingUp = false;
       S.authForm = {}; S.authStep = 0; S.authMode = 'login';
@@ -926,18 +941,27 @@ const actions = {
         status: 'accepted', driverId: S.user.uid,
         driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? 5,
         driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || '',
-        driverPhone: S.profile.phone || '', driverVerified: S.profile.verified === true
+        driverPhone: S.profile.phone || '', driverVerified: S.profile.verified === true,
+        ...(S.profile.captainCode ? { driverCode: S.profile.captainCode } : {})
       });
     });
   }),
   topup: () => act(async () => {
+    if (!inTopupShift()) throw new Error('msg:طلبات الشحن من 8 صباحاً لـ 12 ليلاً بتوقيت دمشق.');
+    const R = PAYMENT_RULES, whats = S.tpMethod === 'whatsapp';
     const amt = Math.round(num(S.form.tpamt) / (S.currency === 'old' ? 100 : 1));
     const ref = (S.form.tpref || '').trim();
-    if (!(amt > 0)) throw new Error('msg:اكتب مبلغ صحيح.');
-    if (ref.length < 4) throw new Error('msg:اكتب رقم عملية التحويل.');
-    await addDoc(collection(db, 'topups'), { driverId: S.user.uid, driverName: S.profile.name, amountNew: amt, ref, status: 'pending', createdAt: serverTimestamp() });
+    if (!Number.isFinite(amt) || amt < R.minTopupNew) throw new Error(`msg:أقل مبلغ للشحن ${R.minTopupNew} ليرة جديدة (${(R.minTopupNew * 100).toLocaleString('en-US')} قديمة).`);
+    if (!whats && ref.length < 4) throw new Error('msg:اكتب رقم عملية التحويل.');
+    const code = S.profile.captainCode || captainCodeFor(S.user.uid);
+    const data = { driverId: S.user.uid, driverCode: code, driverName: S.profile.name, driverPhone: S.profile.phone || '', amountNew: amt, method: whats ? 'whatsapp_cash' : 'syriatel', status: 'pending', createdAt: serverTimestamp() };
+    if (!whats) data.ref = ref;
+    const r = await addDoc(collection(db, 'topups'), data);
+    S.topupWa = waLink(['مرحباً شركة على يمين، طلب شحن رصيد للكابتن:', `• كود الكابتن: ${code}`, `• الاسم: ${S.profile.name}`, `• الهاتف: ${S.profile.phone || '-'}`,
+      `• المبلغ: ${amt.toLocaleString('en-US')} ليرة جديدة (${(amt * 100).toLocaleString('en-US')} قديمة)`, whats ? '• الطريقة: نقداً عبر واتساب' : `• رقم عملية التحويل: ${ref}`, `• رقم الطلب: ${r.id}`].join('\n'));
     S.form.tpamt = S.form.tpref = ''; toast('انرسل طلب الشحن. الإدارة رح تتأكد منه.');
   }),
+  tpm: v => { S.tpMethod = v === 'whatsapp' ? 'whatsapp' : 'syriatel'; S.topupWa = ''; render(); },
   rpOpen: () => { S.reportOpen = true; render(); },
   rpClose: () => { S.reportOpen = false; render(); },
   rpEmergency: () => sendReport('emergency'),
@@ -1028,7 +1052,7 @@ function driverCard(o, call = false) {
   const badge = o.driverVerified ? '<span class="vbadge ok">✓ كابتن موثق</span>' : '<span class="vbadge warn">⚠ حساب غير موثق</span>';
   return `<div class="person">
     <div class="avatar">${initial(o.driverFirstName)}</div>
-    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}</small>${badge}</div>
+    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}${o.driverCode ? ` · <bdi dir="ltr">${esc(o.driverCode)}</bdi>` : ''}</small>${badge}</div>
     ${motor ? '' : `<div class="plate" aria-label="رقم اللوحة">${esc(o.driverPlate)}</div>`}
     ${call && o.driverPhone ? `<a class="call" href="tel:${esc(o.driverPhone)}" aria-label="اتصال بالكابتن">${svg('phone')}</a>` : ''}
   </div>`;
@@ -1303,12 +1327,22 @@ function balanceCard() {
 
 function topupCard() {
   const tn = { pending: 'قيد التأكيد', approved: 'تم الشحن', rejected: 'مرفوض' };
-  return `<div class="topup"><h3>شحن الرصيد عبر سيرياتيل كاش</h3>
-    <ol class="hint"><li>حوّل المبلغ على رقم سيرياتيل كاش: <b dir="ltr">${esc(S.config.topupNumber || 'الإدارة لسا ما حددت الرقم')}</b></li>
-      <li>اكتب المبلغ ورقم عملية التحويل هون.</li><li>الإدارة بتتأكد وبيتشحن رصيدك.</li></ol>
-    <label>المبلغ (${S.currency === 'new' ? 'ليرة جديدة' : 'ليرة قديمة'}) <input id="tpamt" data-f="tpamt" inputmode="numeric" value="${esc(S.form.tpamt || '')}"></label>
-    <label>رقم عملية التحويل <input id="tpref" data-f="tpref" inputmode="numeric" dir="ltr" value="${esc(S.form.tpref || '')}"></label>
-    <button class="btn" data-act="topup" ${S.busy ? 'disabled' : ''}>إرسال طلب الشحن</button>
+  const R = PAYMENT_RULES, ok = inTopupShift(), whats = S.tpMethod === 'whatsapp';
+  const code = S.profile.captainCode || captainCodeFor(S.user && S.user.uid);
+  const minShown = S.currency === 'old' ? R.minTopupNew * 100 : R.minTopupNew;
+  return `<div class="topup"><h3>شحن الرصيد</h3>
+    <div class="capcode"><small>رقم معرّف الكابتن</small><b dir="ltr" id="capCode">${esc(code)}</b></div>
+    <div class="status ${ok ? 'ok' : 'err'}" id="shiftBadge">${shiftText(ok)}</div>
+    <div class="roles" role="group" aria-label="طريقة الشحن">
+      <button type="button" data-tpm="syriatel" aria-pressed="${!whats}">سيرياتيل كاش</button>
+      <button type="button" data-tpm="whatsapp" aria-pressed="${whats}">نقداً عبر واتساب</button></div>
+    ${whats ? '<p class="hint">بنفتحلك واتساب برسالة جاهزة فيها كودك والمبلغ، وبتتفق مع الإدارة على التسليم.</p>'
+      : `<ol class="hint"><li>حوّل المبلغ على رقم سيرياتيل كاش: <b dir="ltr">${esc(S.config.topupNumber || 'الإدارة لسا ما حددت الرقم')}</b></li>
+      <li>اكتب المبلغ ورقم عملية التحويل هون.</li><li>الإدارة بتتأكد وبيتشحن رصيدك.</li></ol>`}
+    <label>المبلغ (${S.currency === 'new' ? 'ليرة جديدة' : 'ليرة قديمة'}) · الحد الأدنى ${minShown.toLocaleString('en-US')} <input id="tpamt" data-f="tpamt" inputmode="numeric" value="${esc(S.form.tpamt || '')}"></label>
+    ${whats ? '' : `<label>رقم عملية التحويل <input id="tpref" data-f="tpref" inputmode="numeric" dir="ltr" value="${esc(S.form.tpref || '')}"></label>`}
+    <button class="btn" id="tpBtn" data-act="topup" ${S.busy || !ok ? 'disabled' : ''}>إرسال طلب الشحن</button>
+    ${S.topupWa ? `<a class="btn go" href="${esc(S.topupWa)}" target="_blank" rel="noopener">أرسل الطلب على واتساب</a>` : ''}
     ${S.topups.length ? `<h3>طلباتك</h3><div class="hist">${S.topups.slice(0, 6).map(t =>
       `<div><span>${fmtDate(t)}<br><small>${tn[t.status] || ''}</small></span><b>${money(t.amountNew)}</b></div>`).join('')}</div>` : ''}</div>`;
 }
@@ -1429,7 +1463,7 @@ function admTopups() {
   const pend = S.adm.topups.filter(t => t.status === 'pending').sort((a, b) => ms(a) - ms(b));
   if (!pend.length) return '';
   return `<div class="panelc" style="border:1.5px solid var(--taxi)"><h3>طلبات شحن بانتظار التأكيد (${pend.length})</h3>${pend.map(t =>
-    `<div class="topreq"><div><b>${esc(t.driverName)}</b><small>${money(t.amountNew)} · عملية <span dir="ltr">${esc(t.ref)}</span><br>${fmtDate(t)}</small></div>
+    `<div class="topreq"><div><b>${esc(t.driverName)}</b> <span class="tag">${esc(t.driverCode || '-')}</span><small>${money(t.amountNew)} · ${t.method === 'whatsapp_cash' ? 'نقداً عبر واتساب' : `سيرياتيل · عملية <span dir="ltr">${esc(t.ref || '-')}</span>`}<br>${t.driverPhone ? `<a href="tel:${esc(t.driverPhone)}" dir="ltr">${esc(t.driverPhone)}</a> · ` : ''}${fmtDate(t)}</small></div>
       <div class="row" style="flex:none"><button class="btn sm go" data-a="tpok" data-id="${t.id}">تأكيد</button><button class="btn sm danger" data-a="tpno" data-id="${t.id}">رفض</button></div></div>`).join('')}
     <p class="hint">تأكد من وصول المبلغ على رقم سيرياتيل كاش قبل التأكيد.</p></div>`;
 }
@@ -1446,6 +1480,7 @@ function admDrivers() {
       <div class="kv">
         <div><span>المركبة</span><b>${motor ? VEHICLES.motor.label : VEHICLES.car.label}</b></div>
         ${motor ? '' : `<div><span>نوع السيارة</span><b>${esc(u.carModel)}</b></div><div><span>رقم اللوحة</span><b>${esc(u.plate)}</b></div>`}
+        <div><span>معرّف الكابتن</span><b dir="ltr">${esc(u.captainCode || '—')}</b></div>
         <div><span>التوثيق</span><b>${u.verified ? '<span class="tag ok">موثق ✓</span>' : '<span class="tag warn">غير موثق</span>'}</b></div>
       </div>
       <div class="stats">
@@ -1482,7 +1517,8 @@ function admUsers() {
       <div class="kv"><div><span>النوع</span><b>${u.role === 'driver' ? 'كابتن' : 'راكب'}</b></div></div>
       <div class="row"><button class="btn sm ${u.phoneVerified ? 'ghost' : 'go'}" data-a="pverify" data-id="${u.id}">${u.phoneVerified ? 'إلغاء التأكيد' : 'تأكيد الرقم يدوياً'}</button>
         <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'حظر الحساب'}</button>
-        <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a></div></div>`).join('') || '<div class="panelc"><p class="hint">ما في نتائج.</p></div>');
+        <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a>
+        <button class="btn sm danger" data-a="deluser" data-id="${u.id}">حذف الحساب</button></div></div>`).join('') || '<div class="panelc"><p class="hint">ما في نتائج.</p></div>');
 }
 
 const waDigits = ph => (toE164(ph) || String(ph || '')).replace(/\D/g, '');
@@ -1600,6 +1636,11 @@ const adminActions = {
   logout: () => logoutNow(),
   approve: id => act(() => updateDoc(doc(db, 'users', id), { approved: !S.adm.users.find(u => u.id === id)?.approved })),
   pverify: id => act(() => updateDoc(doc(db, 'users', id), { phoneVerified: !S.adm.users.find(u => u.id === id)?.phoneVerified })),
+  deluser: id => {
+    const u = S.adm.users.find(x => x.id === id); if (!u || u.role === 'admin') return;
+    if (!confirm(`حذف حساب «${u.name}» نهائياً من قاعدة البيانات؟\n\nملاحظة: تسجيل دخوله بالإيميل بيضل موجود بـ Firebase Authentication. احذفه من هناك كمان إذا بدك تمنعه نهائياً (أو استخدم «حظر الحساب»).`)) return;
+    act(async () => { await deleteDoc(doc(db, 'users', id)); toast('انحذف الحساب'); });
+  },
   suspend: id => act(() => updateDoc(doc(db, 'users', id), { disabled: !S.adm.users.find(u => u.id === id)?.disabled })),
   verify: id => act(() => updateDoc(doc(db, 'users', id), { verified: !S.adm.users.find(u => u.id === id)?.verified })),
   notesave: id => act(async () => {
@@ -1622,12 +1663,12 @@ const adminActions = {
     await runTransaction(db, async tx => {
       const cur = await tx.get(topRef);
       if (!cur.exists() || cur.data().status !== 'pending') throw new Error('msg:الطلب انعالج من قبل.');
-      tx.set(payRef, { driverId: t.driverId, amountNew: t.amountNew, via: 'syriatel', ref: t.ref, topupId: id, createdAt: serverTimestamp(), by: S.user.uid });
+      tx.set(payRef, { driverId: t.driverId, driverCode: t.driverCode || '', amountNew: t.amountNew, via: t.method === 'whatsapp_cash' ? 'whatsapp' : 'syriatel', ref: t.ref || '', topupId: id, createdAt: serverTimestamp(), by: S.user.uid });
       tx.update(topRef, { status: 'approved', paymentId: payRef.id, decidedAt: serverTimestamp() });
     });
     toast('تم شحن رصيد ' + t.driverName);
   }),
-  tpno: id => act(() => updateDoc(doc(db, 'topups', id), { status: 'rejected', decidedAt: serverTimestamp() })),
+  tpno: id => act(async () => { const t = S.adm.topups.find(x => x.id === id); if (!t || t.status !== 'pending') return; await updateDoc(doc(db, 'topups', id), { status: 'rejected', decidedAt: serverTimestamp() }); }),
   ptype: id => { S.promoType = id; render(); },
   pcreate: () => act(async () => {
     const code = (S.form.pcode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -1775,6 +1816,7 @@ function bindPanel(p) {
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
   p.querySelectorAll('[data-fav]').forEach(b => b.onclick = () => favTap(b.dataset.fav));
   p.querySelectorAll('[data-range]').forEach(b => b.onclick = () => { S.walletRange = b.dataset.range; render(); });
+  p.querySelectorAll('[data-tpm]').forEach(b => b.onclick = () => actions.tpm(b.dataset.tpm));
   const q = p.querySelector('#q'); if (q) q.oninput = () => onSearchInput(q.value);
   p.querySelectorAll('[data-f]').forEach(i => i.oninput = () => { S.form[i.dataset.f] = i.value; });
   const pc = p.querySelector('#pc'); if (pc) pc.oninput = () => { S.pcText = pc.value; };
@@ -1952,7 +1994,7 @@ function drawerMenuHtml() {
 
   return `<div class="dr-head">
       <button class="dr-close" type="button" data-m="close" aria-label="إغلاق القائمة">${dI(DP.close)}</button>
-      <div class="dr-who"><div class="dr-av">${initial(p.name)}</div><div class="dr-nm"><b>${esc(p.name)}</b><small>${drv ? 'كابتن' : 'راكب'}</small></div></div>
+      <div class="dr-who"><div class="dr-av">${initial(p.name)}</div><div class="dr-nm"><b>${esc(p.name)}</b><small>${drv ? 'كابتن' : 'راكب'}</small>${drv && p.captainCode ? `<span class="dr-code" dir="ltr">${esc(p.captainCode)}</span>` : ''}</div></div>
       ${bal !== null ? `<div class="dr-bal"><span>رصيدك</span><b><bdi>${money(bal)}</bdi></b></div>` : ''}
       <i class="dr-strip" aria-hidden="true"></i>
     </div>
@@ -2089,7 +2131,21 @@ $('#drawer').addEventListener('touchend', () => { drawerTouchX = null; }, { pass
 
 $('#bell').onclick = askNotif;
 $('#menuBtn').onclick = () => (drawerOpen ? closeDrawer() : openDrawer());
-$('#sheetToggle').onclick = () => { sheetCollapsed = !sheetCollapsed; updateSheetToggle(); lastBottom = -1; updateMapInset(); };
+$('#sheetToggle').onclick = () => { if (sheetSwiped) { sheetSwiped = false; return; } sheetCollapsed = !sheetCollapsed; updateSheetToggle(); lastBottom = -1; updateMapInset(); };
+let sheetSwiped = false, sheetY0 = null;
+{
+  const tg = $('#sheetToggle');
+  tg.addEventListener('touchstart', e => { sheetY0 = e.touches[0].clientY; }, { passive: true });
+  tg.addEventListener('touchend', e => {
+    if (sheetY0 == null) return;
+    const dy = e.changedTouches[0].clientY - sheetY0; sheetY0 = null;
+    if (Math.abs(dy) > 36 && !wide()) {
+      sheetSwiped = true; setTimeout(() => { sheetSwiped = false; }, 400);
+      sheetCollapsed = dy > 0; updateSheetToggle(); lastBottom = -1; updateMapInset();     // سحب لتحت = طي، لفوق = فتح
+    }
+  }, { passive: true });
+  tg.addEventListener('touchcancel', () => { sheetY0 = null; }, { passive: true });
+}
 
 new ResizeObserver(() => requestAnimationFrame(updateMapInset)).observe($('#sheet'));
 addEventListener('resize', () => { if (wide()) sheetCollapsed = false; updateSheetToggle(); lastBottom = -1; updateMapInset(); M?.resize(); });
@@ -2126,6 +2182,11 @@ addEventListener('appinstalled', () => {
   deferredInstall = null; S.canInstall = false; toast('انثبّت التطبيق. بتلاقيه عشاشتك');
   const au = document.getElementById('auth'); if (au && !au.hidden) renderAuth();
 });
+setInterval(() => {
+  const b = document.getElementById('shiftBadge'); if (!b) return;
+  const ok = inTopupShift(); b.className = 'status ' + (ok ? 'ok' : 'err'); b.textContent = shiftText(ok);
+  const btn = document.getElementById('tpBtn'); if (btn) btn.disabled = S.busy || !ok;
+}, 30000);
 addEventListener('online', () => toast('رجع النت، كمّل مشوارك'));
 addEventListener('offline', () => toast('النت قطع عنّا، تأكد من الاتصال', true));
 registerSW();

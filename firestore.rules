@@ -45,7 +45,7 @@ service cloud.firestore {
     /* ---------- المستخدمون ---------- */
     function validNewUser(d) {
       return d.keys().hasAll(['name', 'phone', 'role'])
-        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate'])
+        && d.keys().hasOnly(['name', 'phone', 'role', 'vehicle', 'approved', 'disabled', 'carModel', 'plate', 'captainCode'])
         && isStr(d.name, 2, 60)
         && isStr(d.phone, 8, 20)
         && d.role in ['customer', 'driver']
@@ -55,6 +55,7 @@ service cloud.firestore {
                  && d.vehicle in ['car', 'motor']
                  && d.approved == false          // السائق ما بيقدر يعتمد نفسه
                  && d.disabled == false
+                 && (!('captainCode' in d) || d.captainCode.matches('CAP-[A-Z0-9]{6}'))   // مافي balance: الرصيد بيجي من دفعات الإدارة فقط
                  && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
 
@@ -69,8 +70,13 @@ service cloud.firestore {
         || (signedIn() && request.auth.uid == uid
             && resource.data.get('phoneVerified', false) != true
             && changedKeys().hasOnly(['phone'])
-            && isStr(request.resource.data.phone, 8, 20));
-      allow delete: if false;
+            && isStr(request.resource.data.phone, 8, 20))
+        // الكابتن القديم بيحط كوده مرة وحدة بس (الصيغة CAP-XXXXXX)
+        || (signedIn() && request.auth.uid == uid
+            && resource.data.role == 'driver' && !('captainCode' in resource.data)
+            && changedKeys().hasOnly(['captainCode'])
+            && request.resource.data.captainCode.matches('CAP-[A-Z0-9]{6}'));
+      allow delete: if isAdmin();
     }
 
     /* ---------- الطلبات ---------- */
@@ -115,11 +121,12 @@ service cloud.firestore {
       return isActiveDriver()
         && resource.data.status == 'searching'
         && me().vehicle == resource.data.vehicleType
-        && changedKeys().hasOnly(['status', 'driverId', 'driverFirstName', 'commissionPct',
+        && changedKeys().hasOnly(['status', 'driverId', 'driverCode', 'driverFirstName', 'commissionPct',
                                   'driverVehicle', 'driverCar', 'driverPlate', 'driverPhone', 'driverVerified'])
         && request.resource.data.status == 'accepted'
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.driverVehicle == me().vehicle
+        && (!('driverCode' in request.resource.data) || request.resource.data.driverCode == me().get('captainCode', ''))
         && request.resource.data.commissionPct == commissionNow()   // السائق ما بيقدر يغيّر العمولة
         && (!('driverPhone' in request.resource.data) || request.resource.data.driverPhone == me().phone)
         && (!('driverVerified' in request.resource.data)
@@ -185,16 +192,24 @@ service cloud.firestore {
     /* ---------- طلبات شحن الرصيد ---------- */
     match /topups/{id} {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
+      // دوام الشحن 08:00–24:00 بتوقيت دمشق (UTC+3 ثابت). الحد الأدنى 250 جديدة = 25,000 قديمة.
+      // إذا غيّرت الأرقام هون لازم تغيّرها كمان بملف js/config.js (PAYMENT_RULES)
       allow create: if isActiveDriver()
-        && request.resource.data.keys().hasOnly(['driverId', 'driverName', 'amountNew', 'ref', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll(['driverId', 'driverCode', 'driverName', 'amountNew', 'method', 'status', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['driverId', 'driverCode', 'driverName', 'driverPhone', 'amountNew', 'ref', 'method', 'status', 'createdAt'])
         && request.resource.data.driverId == request.auth.uid
+        && request.resource.data.driverCode == me().get('captainCode', '')
         && request.resource.data.status == 'pending'
-        && request.resource.data.amountNew is number
-        && request.resource.data.amountNew > 0 && request.resource.data.amountNew <= 100000000
-        && isStr(request.resource.data.ref, 4, 60)
+        && request.resource.data.method in ['syriatel', 'whatsapp_cash']
+        && (request.resource.data.method == 'whatsapp_cash' || isStr(request.resource.data.get('ref', ''), 4, 60))
+        && request.resource.data.amountNew is int
+        && request.resource.data.amountNew >= 250 && request.resource.data.amountNew <= 100000000
+        && ((request.time.hours() + 3) % 24) >= 8
         && isStr(request.resource.data.driverName, 1, 60)
+        && (!('driverPhone' in request.resource.data) || isStr(request.resource.data.driverPhone, 0, 25))
         && request.resource.data.createdAt == request.time;
-      allow update: if isAdmin();
+      // الإدارة بتقرّر الطلب مرة وحدة فقط (pending ← approved أو rejected)، فما بيصير اعتماد مكرر ولا تعديل لطلب منتهي
+      allow update: if isAdmin() && resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected'];
       allow delete: if false;
     }
 

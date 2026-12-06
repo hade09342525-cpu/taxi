@@ -15,3 +15,12 @@ export const ADMIN_EMAILS = ["hade.com.1265@gmail.com"];
 
 /* رقم الدعم على واتساب (بالصيغة الدولية بدون + ولا أصفار) */
 export const SUPPORT = { whatsapp: "963992466124", display: "0992466124" };
+
+/* قواعد الدفع والشحن */
+export const PAYMENT_RULES = {
+  passengerPaymentMethod: "cash",  // الراكب بيدفع نقداً للكابتن فقط
+  minTopupNew: 250,                // أقل شحن: 250 ليرة جديدة = 25,000 قديمة
+  shiftStartHour: 8,               // بداية دوام الشحن 08:00 صباحاً
+  shiftEndHour: 24,                // نهاية الدوام 12:00 ليلاً
+  timeZone: "Asia/Damascus"        // (UTC+3). إذا غيّرت الدوام لازم تعدّل كمان firestore.rules
+};
