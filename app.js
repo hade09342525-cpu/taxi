@@ -64,7 +64,7 @@ const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 
 const ACTIVE = ['searching', 'accepted', 'ontrip'];
 const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
 /* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const PREF = {
   get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
@@ -119,12 +119,13 @@ const num = v => Number(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦
 /* الأجرة المعتمدة: النهائية (بعد عدّاد الـ GPS) إذا موجودة، وإلا التقديرية */
 const fareOf = x => Number(x && x.finalFareNew != null ? x.finalFareNew : x && x.fareNew) || 0;
 const commOf = x => Math.round(fareOf(x) * (x.commissionPct ?? S.config.commissionPct ?? 5) / 100);
-/* أجرة المسافة الزايدة: ما بنحاسب إلا على اللي بيتجاوز المتوقع + هامش بسيط (اختلاف المسار) */
-const TRIP_TOLERANCE = o => Math.max(0.3, 0.1 * (o.km || 0));
+/* الأجرة النهائية = المسافة الفعلية بالعدّاد × سعر الكيلومتر (مع الحد الأدنى للأجرة).
+   إذا كان على الطلب خصم، بنحافظ على نفس نسبة الخصم. مثال: رحلة متوقعة 3 كم وعدّاد 2 كم = أجرة 2 كم، وعدّاد 4 كم = أجرة 4 كم. */
 function finalFareFor(o, actualKm) {
-  const extraKm = actualKm - (o.km || 0) - TRIP_TOLERANCE(o);
-  const extra = extraKm > 0 ? Math.round(perKmOf(o.vehicleType || 'car') * extraKm / 5) * 5 : 0;
-  return o.fareNew + extra;
+  const base = fareNew(actualKm, o.vehicleType || 'car');
+  const total = (o.fareNew || 0) + (o.discountNew || 0);
+  const share = total > 0 ? Math.min(1, (o.fareNew || 0) / total) : 1;
+  return Math.max(0, Math.round(base * share / 5) * 5);
 }
 
 /* الرصيد المسبق = كل الشحنات - عمولات الرحلات المكتملة */
@@ -604,10 +605,11 @@ const odoDriverBox = o => `<div class="status ok odo"><div class="odo-r"><span>�
   <div class="odo-r"><span>الأجرة لحد الآن</span><b id="odoFare">${money(finalFareFor(o, tripOrderId === o.id ? tripMeters / 1000 : 0))}</b></div>
   <small id="odoWarn" hidden>إشارة الـ GPS ضعيفة. العدّاد متوقف مؤقتاً.</small></div>`;
 const odoCustomerBox = o => (o.status === 'ontrip' && o.tripKm != null)
-  ? `<div class="status odo"><div class="odo-r"><span>المسافة المقطوعة</span><b>${Number(o.tripKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div></div>` : '';
+  ? `<div class="status odo"><div class="odo-r"><span>المسافة المقطوعة</span><b>${Number(o.tripKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
+    <div class="odo-r"><span>الأجرة لحد الآن (حسب العدّاد)</span><b>${money(finalFareFor(o, Number(o.tripKm)))}</b></div></div>` : '';
 const doneSummary = o => (o.finalFareNew != null && o.actualKm != null)
   ? `<div class="status odo"><div class="odo-r"><span>المسافة الفعلية</span><b>${Number(o.actualKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المسافة المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
-     <div class="odo-r"><span>الأجرة التقديرية</span><b>${money(o.fareNew)}</b></div><div class="odo-r"><span>الأجرة النهائية</span><b>${money(o.finalFareNew)}</b></div></div>` : '';
+     <div class="odo-r"><span>الأجرة التقديرية</span><b>${money(o.fareNew)}</b></div><div class="odo-r"><span>الأجرة النهائية (حسب العدّاد)</span><b>${money(o.finalFareNew)}</b></div></div>` : '';
 
 /* ---------- تتبع الكابتن ---------- */
 function syncTracking() {
@@ -988,6 +990,7 @@ const actions = {
       upd.actualKm = km; upd.finalFareNew = finalFareFor(o, km);
     }
     await updateDoc(orderRef(o.id), upd);
+    if (upd.finalFareNew == null) toast('العدّاد ما سجّل مسافة، فانعتمدت الأجرة التقديرية.', true);
     PREF.set('trip_' + o.id, '0'); tripMeters = 0; tripLast = null; tripOrderId = null; lastTripKm = null;
     S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); }),
   rate: n => act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })),
@@ -1023,6 +1026,7 @@ function fareBox(km, type, opt = {}) {
     <div><span>سعر الكيلومتر</span><span>${money(perKmOf(type || 'car'))}</span></div>
     ${disc ? `<div class="disc"><span>خصم ${esc(opt.code || '')}</span><span>- ${money(disc)}</span></div>` : ''}
     <div class="total"><span>الأجرة التقريبية</span><span data-fare="${total}">${money(total)}</span></div>
+    <div class="note"><span>الأجرة النهائية بتنحسب حسب المسافة الفعلية بعدّاد الرحلة.</span></div>
   </div>`;
 }
 const orderFare = o => fareBox(o.km, o.vehicleType, { discount: o.discountNew || 0, code: o.promoCode });

@@ -42,6 +42,24 @@ service cloud.firestore {
       return exists(configPath()) ? get(configPath()).data.get('commissionPct', 5) : 5;
     }
 
+    /* ---------- أجرة العدّاد ---------- */
+    function ratePerKm(vt) {
+      return exists(configPath())
+        ? get(configPath()).data.get(vt == 'motor' ? 'motorPerKm' : 'carPerKm', vt == 'motor' ? 75 : 100)
+        : (vt == 'motor' ? 75 : 100);
+    }
+    function minFareNow() { return exists(configPath()) ? get(configPath()).data.get('minFareNew', 0) : 0; }
+    function meterFareMatches() {
+      let d = request.resource.data;
+      let o = resource.data;
+      let raw = d.actualKm * ratePerKm(o.vehicleType);
+      let base = raw > minFareNow() ? raw : minFareNow();
+      let total = o.fareNew + o.discountNew;          // الأجرة قبل الخصم
+      // الراكب بيدفع base × (fareNew / total). بنقارن بالضرب لتجنّب القسمة، وبسماح 6 ليرة للتقريب
+      return d.finalFareNew * total >= base * o.fareNew - 6 * total
+          && d.finalFareNew * total <= base * o.fareNew + 6 * total;
+    }
+
     /* ---------- المستخدمون ---------- */
     function validNewUser(d) {
       return d.keys().hasAll(['name', 'phone', 'role'])
@@ -140,14 +158,16 @@ service cloud.firestore {
           || (changedKeys().hasOnly(['status', 'doneAt', 'actualKm', 'finalFareNew'])
              && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
              && request.resource.data.doneAt is number
-             // المسافة الفعلية والأجرة النهائية: لازم يجوا مع بعض وضمن حدود منطقية (ما بتنزل عن التقديرية ولا بتعدّي ضعفها + 500)
+             // الأجرة النهائية بتنحسب من العدّاد: المسافة الفعلية × سعر الكيلومتر الحالي (أو الحد الأدنى)، مع نسبة خصم الطلب.
+             // المسافة والأجرة لازم يجوا مع بعض، والأجرة لازم تطابق الحساب (فرق التقريب لأقرب 5 بس)
              && (!('finalFareNew' in request.resource.data) || (
                    'actualKm' in request.resource.data
                    && request.resource.data.actualKm is number
                    && request.resource.data.actualKm >= 0 && request.resource.data.actualKm <= 500
+                   && request.resource.data.actualKm <= resource.data.km * 3 + 5
                    && request.resource.data.finalFareNew is number
-                   && request.resource.data.finalFareNew >= resource.data.fareNew
-                   && request.resource.data.finalFareNew <= resource.data.fareNew * 2 + 500))
+                   && request.resource.data.finalFareNew >= 0
+                   && meterFareMatches()))
              && (!('actualKm' in request.resource.data) || 'finalFareNew' in request.resource.data))
           || (changedKeys().hasOnly(['driverLoc', 'tripKm'])
              && resource.data.status in ['accepted', 'ontrip']

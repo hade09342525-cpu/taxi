@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.alayamin.app",
+      "sha256_cert_fingerprints": [
+        "ضع هنا بصمة SHA-256 اللي بتطلع من PWABuilder"
+      ]
+    }
+  }
+]
