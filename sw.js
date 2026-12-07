@@ -7,7 +7,7 @@ const VERSION = 'v2.1.0';
 const CACHE = 'ala-yamin-' + VERSION;
 const SHELL = [
   './', 'index.html', 'style.css', 'legal.css', 'app.js', 'config.js',
-  'logo.webp', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'manifest.webmanifest',
+  'logo.webp', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest',
   'privacy.html', 'terms.html'
 ];
 
